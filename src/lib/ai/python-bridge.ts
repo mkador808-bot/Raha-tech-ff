@@ -26,7 +26,7 @@ export function resolvePythonExecutable(cwd: string = process.cwd()): string {
     path.join(cwd, 'raha_ai_engine', '.venv', 'bin', 'python'),
   ];
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
+    if (fs.existsSync(/*turbopackIgnore: true*/ candidate)) {
       return candidate;
     }
   }
@@ -56,12 +56,16 @@ export async function invokePythonAI<T = Record<string, unknown>>(
   };
 
   return new Promise((resolve) => {
-    const child = spawn(pythonBin, ['-m', 'raha_ai_engine.bridge.cli_bridge'], {
-      cwd,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+    const child = spawn(
+      /*turbopackIgnore: true*/ pythonBin,
+      ['-m', 'raha_ai_engine.bridge.cli_bridge'],
+      {
+        cwd,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      }
+    );
 
     let stdout = '';
     let stderr = '';

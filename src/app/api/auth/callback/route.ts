@@ -11,7 +11,12 @@ import { provisionAuthenticatedUserProfile } from '@/lib/supabase/profile-provis
  * and redirects to the authoritative role dashboard.
  */
 export async function GET(request: NextRequest) {
-  const { searchParams, origin } = new URL(request.url);
+  const { searchParams, origin: requestOrigin } = new URL(request.url);
+  const forwardedHost = request.headers.get('x-forwarded-host');
+  const forwardedProto = request.headers.get('x-forwarded-proto') || 'https';
+  const origin = forwardedHost
+    ? `${forwardedProto}://${forwardedHost}`
+    : process.env.NEXT_PUBLIC_SITE_URL?.trim() || requestOrigin;
   const code = searchParams.get('code');
   const tokenHash = searchParams.get('token_hash');
   const otpType = searchParams.get('type') as EmailOtpType | null;
