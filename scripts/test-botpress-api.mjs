@@ -58,7 +58,10 @@ test('toBotpressPublicDoctor strips private email and attaches bookingPageUrl', 
   );
 
   assert.equal('email' in pub, false);
-  assert.equal(pub.bookingPageUrl, 'https://raha-tech.vercel.app/doctors?specialty=orthopedic');
+  assert.equal(
+    pub.bookingPageUrl,
+    'https://raha-tech.vercel.app/doctors/11111111-1111-4111-8111-111111111111/book'
+  );
   assert.equal(pub.primarySpecialtyEn, 'Orthopedic Rehabilitation');
 });
 

@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import Image from 'next/image';
+import Link from 'next/link';
 import { Doctor } from '@/lib/types';
 import { useLanguage } from '@/context/LanguageContext';
 import { SPECIALTIES } from '@/data/specialties';
@@ -14,6 +15,7 @@ import {
   PhoneCall,
   MessageCircle,
   Stethoscope,
+  CalendarCheck,
 } from 'lucide-react';
 
 interface DoctorCardProps {
@@ -56,12 +58,21 @@ export default function DoctorCard({ doctor }: DoctorCardProps) {
     }
   };
 
-  const phoneHref = `tel:${doctor.phone}`;
-  const whatsappHref = `https://wa.me/${doctor.whatsapp.replace(/[^0-9]/g, '')}?text=${encodeURIComponent(
-    language === 'ar'
-      ? `مرحباً د. ${doctor.nameAr}، أود الاستفسار بخصوص حجز جلسة علاج طبيعي عبر منصة Raha تك.`
-      : `Hello Dr. ${doctor.nameEn}, I would like to inquire regarding booking a physiotherapy consultation via Raha تك platform.`
-  )}`;
+  const rawPhone = (doctor.phone || '').trim();
+  const phoneDigits = rawPhone.replace(/[^0-9]/g, '');
+  const hasValidPhone = phoneDigits.length >= 7;
+  const phoneHref = hasValidPhone ? `tel:${rawPhone.replace(/[^0-9+]/g, '')}` : null;
+
+  const rawWhatsapp = (doctor.whatsapp || '').trim();
+  const whatsappDigits = rawWhatsapp.replace(/[^0-9]/g, '');
+  const hasValidWhatsapp = whatsappDigits.length >= 7;
+  const whatsappHref = hasValidWhatsapp
+    ? `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(
+        language === 'ar'
+          ? `مرحباً د. ${doctor.nameAr}، أود الاستفسار بخصوص حجز جلسة علاج طبيعي عبر منصة Raha تك.`
+          : `Hello Dr. ${doctor.nameEn}, I would like to inquire regarding booking a physiotherapy consultation via Raha تك platform.`
+      )}`
+    : null;
 
   return (
     <div className="bg-white dark:bg-slate-800/90 rounded-3xl p-6 border border-amber-100 dark:border-slate-700/60 shadow-sm hover:shadow-xl hover:border-raha-gold-400 transition-all duration-300 flex flex-col justify-between">
@@ -190,31 +201,48 @@ export default function DoctorCard({ doctor }: DoctorCardProps) {
         </div>
       </div>
 
-      {/* Bottom Action Buttons: Direct Call & WhatsApp */}
-      <div className="mt-5 pt-4 border-t border-slate-100 dark:border-slate-700/60">
-        <div className="grid grid-cols-2 gap-2">
-          {/* Direct Call Button (Working tel: link) */}
-          <a
-            href={phoneHref}
-            className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-200 transition-colors"
-            title={language === 'ar' ? 'اتصال هاتفي مباشر' : 'Direct Call'}
-          >
-            <PhoneCall className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-            <span>{language === 'ar' ? 'اتصال' : 'Call'}</span>
-          </a>
+      {/* Bottom Action Buttons: Book Appointment, WhatsApp & Call */}
+      <div className="mt-5 pt-4 border-t border-slate-100 dark:border-slate-700/60 space-y-2">
+        <Link
+          href={`/doctors/${doctor.id}/book`}
+          className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-xs font-bold bg-gradient-to-r from-raha-gold-600 to-raha-gold-500 hover:from-raha-gold-700 hover:to-raha-gold-600 text-white shadow-sm hover:shadow transition-all"
+          title={language === 'ar' ? 'حجز موعد مع الطبيب' : 'Book Appointment'}
+        >
+          <CalendarCheck className="w-4 h-4 shrink-0" />
+          <span>{language === 'ar' ? 'احجز موعد' : 'Book Appointment'}</span>
+        </Link>
 
-          {/* Direct WhatsApp Button (Working wa.me link) */}
-          <a
-            href={whatsappHref}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl text-xs font-bold bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 transition-colors"
-            title={language === 'ar' ? 'محادثة واتساب مباشرة' : 'WhatsApp Chat'}
+        {(hasValidWhatsapp || hasValidPhone) && (
+          <div
+            className={`grid gap-2 ${
+              hasValidWhatsapp && hasValidPhone ? 'grid-cols-2' : 'grid-cols-1'
+            }`}
           >
-            <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
-            <span>{language === 'ar' ? 'واتساب' : 'WhatsApp'}</span>
-          </a>
-        </div>
+            {whatsappHref && (
+              <a
+                href={whatsappHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl text-xs font-bold bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 transition-colors"
+                title={language === 'ar' ? 'محادثة واتساب مباشرة' : 'WhatsApp Chat'}
+              >
+                <MessageCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span>{language === 'ar' ? 'واتساب' : 'WhatsApp'}</span>
+              </a>
+            )}
+
+            {phoneHref && (
+              <a
+                href={phoneHref}
+                className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-200 transition-colors"
+                title={language === 'ar' ? 'اتصال هاتفي مباشر' : 'Direct Call'}
+              >
+                <PhoneCall className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                <span>{language === 'ar' ? 'اتصال' : 'Call'}</span>
+              </a>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

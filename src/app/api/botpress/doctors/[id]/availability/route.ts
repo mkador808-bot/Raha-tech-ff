@@ -194,7 +194,7 @@ export async function GET(
         doctor: toBotpressPublicDoctor(doctor, siteOrigin, availability),
         dateWindow: { startDate, endDate, days },
         availability,
-        bookingPageUrl: `${siteOrigin.replace(/\/+$/, '')}/doctors?specialty=${encodeURIComponent(doctor.primarySpecialty)}`,
+        bookingPageUrl: `${siteOrigin.replace(/\/+$/, '')}/doctors/${encodeURIComponent(doctor.id)}/book`,
         bookingStatusPageUrl: `${siteOrigin.replace(/\/+$/, '')}/patient/dashboard`,
         readOnlyNotice: {
           en: BOTPRESS_READ_ONLY_NOTICE_EN,

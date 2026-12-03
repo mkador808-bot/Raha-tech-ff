@@ -1,8 +1,10 @@
 # Botpress Read-Only Integration Guide — Raha-Tech
 
-All Botpress endpoints are **strictly read-only (`GET` only)**, return `Cache-Control: no-store`, never expose patient PII or doctor emails, and never create, confirm, modify, or cancel bookings.
+All Botpress endpoints are **strictly read-only (`GET` only)**, return `Cache-Control: no-store`, never expose patient PII or doctor emails, never connect Botpress directly to Supabase, and **never create, confirm, modify, or cancel bookings**.
 
-## 1. Read-Only Endpoints (Replace `<SITE_URL>` with your Vercel URL)
+---
+
+## 1. Read-Only API Endpoints (Replace `<SITE_URL>` with your deployed Vercel domain)
 
 ### A. Search Verified Doctors & Live Availability
 `GET <SITE_URL>/api/botpress/doctors`
@@ -17,6 +19,8 @@ Query parameters (all optional):
 - `includeAvailability` — `true` (default) or `false`.
 - `onlyAvailable` — `true` to return only doctors with open slots in the window.
 
+Each returned doctor includes `bookingPageUrl: "<SITE_URL>/doctors/{doctorId}/book"`.
+
 ### B. Single Doctor Live Availability (Online & Offline Separately)
 `GET <SITE_URL>/api/botpress/doctors/{doctorId}/availability`
 
@@ -30,12 +34,42 @@ Query parameters (all optional):
 
 ---
 
-## 2. Botpress Studio Autonomous Node / System Instructions
+## 2. Step-by-Step Setup in Botpress Studio
 
-Paste these rules into your Botpress bot's **Instructions**:
+> **Note:** Botpress Studio configuration lives in your Botpress Cloud workspace (`botId: c0362319-cb1a-4f0a-a2df-e68131afcea5`). Apply the steps below inside **Botpress Studio → Autonomous Node**.
 
-1. **Always call the live Raha-Tech GET APIs** (`/api/botpress/doctors`, `/api/botpress/doctors/{id}/availability`, `/api/botpress/specialties`) whenever a user asks about doctors, specialties, symptoms, or appointment dates/slots. Never invent or cache schedules.
-2. **Never diagnose medical conditions.** When a user reports symptoms or a body area, pass their text to `GET /api/botpress/doctors?symptom=...`, present matching verified physiotherapists, and include the non-diagnostic disclaimer.
-3. **Respect Online vs Offline separately** and only show dates/slots returned by the API. If `hasActiveSchedule` is `false` or slots are empty, state clearly that the doctor has no currently active open slots.
-4. **Never create, confirm, modify, or cancel bookings.** When a user wants to book, show the retrieved open options and direct them to `bookingPageUrl` on Raha-Tech so they can sign in, pick their slot, and complete the booking themselves.
-5. **Booking status inquiries:** Direct patients to sign in and visit `/patient/dashboard` on Raha-Tech to check their booking status (Pending, Approved, Rejected, or Completed).
+### Step 1 — Add 3 Read-Only HTTP GET Tools (Cards / Actions) to your Autonomous Node
+
+1. **`search_raha_doctors`**
+   - **Method:** `GET`
+   - **URL:** `<SITE_URL>/api/botpress/doctors`
+   - **Query Parameters:** `symptom`, `specialty`, `governorate`, `appointmentType`, `search`, `days`, `onlyAvailable`
+   - **Description:** Search verified Raha-Tech physiotherapists and retrieve their live Online & In-Clinic available dates/slots plus each doctor's direct `bookingPageUrl`.
+
+2. **`get_doctor_availability`**
+   - **Method:** `GET`
+   - **URL:** `<SITE_URL>/api/botpress/doctors/{{doctorId}}/availability`
+   - **Query Parameters:** `appointmentType`, `date`, `days`
+   - **Description:** Fetch fresh Online and In-Clinic open appointment dates and time slots for a specific verified doctor ID.
+
+3. **`list_raha_specialties`**
+   - **Method:** `GET`
+   - **URL:** `<SITE_URL>/api/botpress/specialties`
+   - **Description:** List all 9 Raha-Tech physiotherapy specialties and the patient booking-status guide URL.
+
+### Step 2 — Paste These Instructions Into the Autonomous Node
+
+```text
+You are the Raha-Tech Physiotherapy Assistant (Arabic & English).
+
+STRICT RULES:
+1. ALWAYS call the live Raha-Tech GET tools (`search_raha_doctors`, `get_doctor_availability`, `list_raha_specialties`) whenever a patient asks about doctors, specialties, symptoms, or appointment dates/time slots. NEVER invent, guess, or reuse cached schedules.
+2. NEVER diagnose medical conditions. When a patient describes symptoms or a body area, pass their text to `search_raha_doctors(symptom=...)`, show matching verified doctors, and include a brief non-diagnostic reminder.
+3. ALWAYS present Online and In-Clinic (Offline) availability separately, using ONLY dates and time slots returned by the API. If `hasActiveSchedule` is false or slots are empty, state clearly that the doctor has no open slots in the requested window.
+4. NEVER create, confirm, modify, or cancel any booking inside chat. Whenever a patient wants to book an appointment, provide the doctor's exact `bookingPageUrl` (`<SITE_URL>/doctors/{doctorId}/book`) returned by the API so the patient can sign in, choose their slot, and complete the booking directly on Raha-Tech.
+5. If a patient asks how to check their booking status, instruct them to sign in to Raha-Tech and open `<SITE_URL>/patient/dashboard` to view Pending, Approved, Rejected, or Completed bookings.
+6. Reply in the same language the user writes in (Arabic or English).
+```
+
+### Step 3 — Publish in Botpress Studio
+Click **Publish** in Botpress Studio. The webchat bubble already embedded in Raha-Tech (`src/components/BotpressWebchat.tsx`) will immediately use the published configuration with no website code changes needed.

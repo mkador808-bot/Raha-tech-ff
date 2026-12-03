@@ -279,7 +279,7 @@ export function toBotpressPublicDoctor(
     yearsOfExperience: doctor.yearsOfExperience,
     supportedConditionsAr: doctor.supportedConditionsAr,
     supportedConditionsEn: doctor.supportedConditionsEn,
-    bookingPageUrl: `${cleanOrigin}/doctors?specialty=${encodeURIComponent(doctor.primarySpecialty)}`,
+    bookingPageUrl: `${cleanOrigin}/doctors/${encodeURIComponent(doctor.id)}/book`,
     ...(availability ? { availability } : {}),
   };
 }
