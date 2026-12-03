@@ -6,6 +6,7 @@ import { AuthProvider } from '@/context/AuthContext';
 import Navbar from '@/components/Navbar';
 import Footer from '@/components/Footer';
 import MedicalSafetyBanner from '@/components/MedicalSafetyBanner';
+import BotpressWebchat from '@/components/BotpressWebchat';
 
 export const metadata: Metadata = {
   title: 'Raha تك — From First Diagnosis to Full Recovery',
@@ -31,6 +32,10 @@ export default function RootLayout({
           rel="stylesheet"
           href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;900&family=Inter:wght@400;500;600;700;800&display=swap"
         />
+        <link
+          rel="stylesheet"
+          href="https://vdk-viber-runtime-prod.bot.botpress.host/edge/webchat.css"
+        />
       </head>
       <body className="min-h-screen flex flex-col font-arabic bg-raha-warm-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
         <LanguageProvider>
@@ -47,6 +52,7 @@ export default function RootLayout({
             </AuthProvider>
           </ThemeProvider>
         </LanguageProvider>
+        <BotpressWebchat />
       </body>
     </html>
   );
