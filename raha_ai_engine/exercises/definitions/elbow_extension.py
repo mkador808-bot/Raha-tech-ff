@@ -27,10 +27,16 @@ def get_config() -> ExerciseConfig:
         relevant_joints=["elbow", "shoulder"],
         required_landmarks=["right_hip", "right_shoulder", "right_elbow", "right_wrist"],
         optional_landmarks=["left_shoulder", "left_elbow", "left_wrist"],
-        required_camera_views=[CameraView.SIDE_LEFT, CameraView.SIDE_RIGHT, CameraView.SIDE_EITHER],
+        required_camera_views=[
+            CameraView.FRONT,
+            CameraView.OBLIQUE_45,
+            CameraView.SIDE_LEFT,
+            CameraView.SIDE_RIGHT,
+            CameraView.SIDE_EITHER,
+        ],
         camera_positioning_instructions=(
-            "Position the camera to the side of the moving arm so the shoulder, elbow, "
-            "and wrist remain clearly visible throughout full extension."
+            "Stand in a Front or 3-4 view (or side profile) so your shoulder, elbow, "
+            "wrist, and hip remain clearly visible throughout elbow extension."
         ),
         movement_mode=MovementMode.REPETITION_ANGLE_INCREASE,
         movement_direction="elbow_extension_straightening",

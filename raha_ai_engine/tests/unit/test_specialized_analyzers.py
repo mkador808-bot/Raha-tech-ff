@@ -280,3 +280,111 @@ def test_elbow_extension_valid_rep_arm_selection_cooldown_and_form_violations() 
     lean_out = analyzer.process_pose_frame(arm_frame(165.0, torso_lean_dx=0.14, ts=6.0))
     assert any(w.code == "UPPER_BODY_INSTABILITY" for w in lean_out.warnings)
     assert "Keep your upper body steady." in lean_out.feedback_messages
+
+
+def test_all_four_exercises_emit_landmarks_skeleton_and_angles_through_session_engine_and_websocket() -> None:
+    """End-to-end regression test through ExerciseSessionEngine and FastAPI WebSocket."""
+    import time
+    import cv2
+    import numpy as np
+    from fastapi.testclient import TestClient
+    from raha_ai_engine.computer_vision.session_engine import ExerciseSessionEngine
+    from raha_ai_engine.schemas.movement import CameraView
+    from raha_ai_engine.server.cv_api import SessionTokenClaims, create_app, sign_session_token
+
+    class _FrontViewStubDetector:
+        """Simulates MediaPipe Pose returning a Front-view 33-landmark-style upper/lower body pose."""
+
+        def process_frame(self, frame, *, frame_index=0, timestamp_sec=0.0, color_space="BGR"):
+            lms = {
+                "nose": _pt("nose", 0.50, 0.15, 0.95),
+                "left_shoulder": _pt("left_shoulder", 0.38, 0.30, 0.95),
+                "right_shoulder": _pt("right_shoulder", 0.62, 0.30, 0.95),
+                "left_elbow": _pt("left_elbow", 0.35, 0.48, 0.95),
+                "right_elbow": _pt("right_elbow", 0.65, 0.48, 0.95),
+                "left_wrist": _pt("left_wrist", 0.34, 0.65, 0.95),
+                "right_wrist": _pt("right_wrist", 0.66, 0.65, 0.95),
+                "left_hip": _pt("left_hip", 0.42, 0.60, 0.95),
+                "right_hip": _pt("right_hip", 0.58, 0.60, 0.95),
+                "left_knee": _pt("left_knee", 0.42, 0.80, 0.95),
+                "right_knee": _pt("right_knee", 0.58, 0.80, 0.95),
+                "left_ankle": _pt("left_ankle", 0.42, 0.95, 0.95),
+                "right_ankle": _pt("right_ankle", 0.58, 0.95, 0.95),
+            }
+            res = build_pose_frame_result(lms, frame_index=frame_index, timestamp_sec=timestamp_sec, min_visibility=0.5)
+            return res.model_copy(update={"estimated_camera_view": CameraView.FRONT})
+
+        def close(self) -> None:
+            pass
+
+    registry = ExerciseRegistry(load_builtin=True)
+    dummy_bgr = np.zeros((48, 64, 3), dtype=np.uint8)
+
+    # 1. Verify all 4 core exercises through ExerciseSessionEngine
+    checks = [
+        ("wall_push_ups", CameraView.SIDE_RIGHT, {"elbow", "back_alignment"}),
+        ("shoulder_abduction", CameraView.FRONT, {"left_shoulder", "right_shoulder"}),
+        ("standing_march", CameraView.FRONT, {"left_hip", "right_hip"}),
+        ("ELBOW_EXTENSION", CameraView.FRONT, {"elbow", "shoulder_elevation"}),
+    ]
+    for ex_id, view, expected_angles in checks:
+        cfg = registry.get(ex_id)
+        engine = ExerciseSessionEngine(
+            cfg,
+            session_id=f"reg-{ex_id}",
+            patient_id="pat-reg",
+            camera_view=view,
+            pose_detector=_FrontViewStubDetector(),
+        )
+        upd = engine.process_frame(dummy_bgr, timestamp_sec=0.1)
+        assert upd.pose_detected is True, f"{ex_id}: pose not detected"
+        assert upd.camera_view_supported is True, f"{ex_id}: camera view rejected ({view})"
+        assert len(upd.overlay_landmarks) >= 8, f"{ex_id}: missing overlay_landmarks"
+        assert expected_angles.issubset(set(upd.joint_angles.keys())), (
+            f"{ex_id}: expected {expected_angles}, got {upd.joint_angles}"
+        )
+        assert upd.specialized_phase is not None, f"{ex_id}: missing specialized_phase"
+        engine.close()
+
+    # 2. Verify ELBOW_EXTENSION over real FastAPI WebSocket with Front-view camera_view=UNKNOWN (auto-detected FRONT)
+    secret = "regression-elbow-extension-websocket-secret-32c"
+    app = create_app(signing_secret=secret, pose_detector_factory=_FrontViewStubDetector)
+    client = TestClient(app)
+    now = int(time.time())
+    token = sign_session_token(
+        SessionTokenClaims(
+            session_id="ws-elbow-reg-1",
+            patient_id="pat-reg",
+            booking_id="bk-reg",
+            prescription_id="rx-reg",
+            exercise_id="ELBOW_EXTENSION",
+            iat=now - 5,
+            exp=now + 300,
+            camera_view=CameraView.UNKNOWN,
+            target_fps=10.0,
+        ),
+        secret,
+    )
+    ok, encoded = cv2.imencode(".jpg", dummy_bgr)
+    assert ok
+
+    with client.websocket_connect(f"/ws/cv/session?token={token}") as ws:
+        started = ws.receive_json()
+        assert started["type"] == "session_started"
+        assert started["exercise_id"] == "ELBOW_EXTENSION"
+
+        ws.send_bytes(encoded.tobytes())
+        msg = ws.receive_json()
+        assert msg["type"] == "frame_update"
+        u = msg["update"]
+        assert u["camera_view_supported"] is True
+        assert u["pose_detected"] is True
+        assert len(u["overlay_landmarks"]) >= 8
+        assert "elbow" in u["joint_angles"]
+        assert "shoulder_elevation" in u["joint_angles"]
+        assert u["specialized_phase"] == "START"
+
+        ws.send_json({"type": "finalize"})
+        final_msg = ws.receive_json()
+        assert final_msg["type"] == "session_summary"
+        assert final_msg["summary"]["exercise_id"] == "ELBOW_EXTENSION"

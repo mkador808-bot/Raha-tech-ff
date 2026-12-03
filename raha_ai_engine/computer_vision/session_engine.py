@@ -388,6 +388,9 @@ class ExerciseSessionEngine:
                 interrupted_attempts=summary.interrupted_attempts,
                 hold_duration_sec=summary.hold_duration_sec,
                 warnings=frame_warnings,
+                tracking_confidence=round(float(pose_res.overall_confidence), 3),
+                overlay_landmarks=extract_overlay_landmarks(pose_res.landmarks),
+                camera_positioning_instructions=self._config.camera_positioning_instructions,
             )
 
         # 2. Primary joint angle calculation (2D estimate)
