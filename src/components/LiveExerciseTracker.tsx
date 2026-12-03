@@ -4,14 +4,21 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useLanguage } from '@/context/LanguageContext';
 import type { ExercisePrescription } from '@/lib/types';
 import {
+  normalizeMobileCameraStreamUrl,
+  resolveDefaultMobileCameraUrl,
+} from '@/lib/rehabilitation/mobile-camera';
+import {
   Activity,
   AlertCircle,
   AlertTriangle,
   Camera,
   CheckCircle2,
+  Laptop,
   Loader2,
+  Pencil,
   Play,
   ShieldCheck,
+  Smartphone,
   Square,
   StopCircle,
   WifiOff,
@@ -78,6 +85,7 @@ interface ExerciseSessionSummary {
 
 type TrackerStatus =
   | 'idle'
+  | 'testing_mobile_camera'
   | 'initializing'
   | 'requesting_camera'
   | 'connecting'
@@ -86,6 +94,8 @@ type TrackerStatus =
   | 'saving'
   | 'saved'
   | 'error';
+
+type CameraSource = 'laptop' | 'mobile';
 
 export interface LiveExerciseTrackerProps {
   exercise: ExercisePrescription;
@@ -114,6 +124,15 @@ export default function LiveExerciseTracker({
   const timerRef = useRef<number | null>(null);
   const activeExerciseIdRef = useRef<string>(exercise.canonicalExerciseId || '');
   const finalizingRef = useRef<boolean>(false);
+  const mobileFetchInFlightRef = useRef<boolean>(false);
+  const activeMobileUrlRef = useRef<string>('');
+
+  const [cameraSource, setCameraSource] = useState<CameraSource>('laptop');
+  const [mobileCameraUrl, setMobileCameraUrl] = useState<string>(() =>
+    resolveDefaultMobileCameraUrl()
+  );
+  const [editingMobileUrl, setEditingMobileUrl] = useState<boolean>(false);
+  const [verifiedMobileStreamUrl, setVerifiedMobileStreamUrl] = useState<string | null>(null);
 
   const [side, setSide] = useState<'right' | 'left'>('right');
   const [status, setStatus] = useState<TrackerStatus>('idle');
@@ -123,6 +142,9 @@ export default function LiveExerciseTracker({
   const [framesSent, setFramesSent] = useState(0);
 
   const cleanupMediaAndSocket = useCallback(() => {
+    mobileFetchInFlightRef.current = false;
+    activeMobileUrlRef.current = '';
+    setVerifiedMobileStreamUrl(null);
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
@@ -249,6 +271,37 @@ export default function LiveExerciseTracker({
     }, FRAME_INTERVAL_MS);
   }, []);
 
+  const startMobileFrameCaptureLoop = useCallback((ws: WebSocket, streamUrl: string) => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+    }
+    activeMobileUrlRef.current = streamUrl;
+
+    timerRef.current = window.setInterval(() => {
+      if (ws.readyState !== WebSocket.OPEN || finalizingRef.current) return;
+      if (ws.bufferedAmount > MAX_WS_BUFFERED_BYTES) return;
+      if (mobileFetchInFlightRef.current) return;
+
+      mobileFetchInFlightRef.current = true;
+      fetch(`/api/cv/mobile-camera/snapshot?url=${encodeURIComponent(streamUrl)}`, {
+        cache: 'no-store',
+      })
+        .then((res) => (res.ok ? res.arrayBuffer() : null))
+        .then((buf) => {
+          if (buf && ws.readyState === WebSocket.OPEN && !finalizingRef.current) {
+            ws.send(buf);
+            setFramesSent((n) => n + 1);
+          }
+        })
+        .catch(() => {
+          // Transient mobile snapshot drop; next interval will retry
+        })
+        .finally(() => {
+          mobileFetchInFlightRef.current = false;
+        });
+    }, FRAME_INTERVAL_MS);
+  }, []);
+
   const handleStartTracking = async () => {
     cleanupMediaAndSocket();
     finalizingRef.current = false;
@@ -256,6 +309,43 @@ export default function LiveExerciseTracker({
     setFinalSummary(null);
     setLatestUpdate(null);
     setFramesSent(0);
+
+    // 0. If Mobile Camera (IP Webcam) is selected, test the stream URL BEFORE starting the CV session
+    let verifiedMobileUrl: string | null = null;
+    if (cameraSource === 'mobile') {
+      setStatus('testing_mobile_camera');
+      const normalized = normalizeMobileCameraStreamUrl(mobileCameraUrl);
+      setMobileCameraUrl(normalized);
+      try {
+        const testRes = await fetch('/api/cv/mobile-camera/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: normalized }),
+        });
+        const testJson = await testRes.json();
+        if (!testRes.ok || !testJson?.success || !testJson?.streamUrl) {
+          setStatus('error');
+          setErrorMessage(
+            testJson?.error ||
+              (isAr
+                ? `تعذر الاتصال بكاميرا الهاتف على الرابط ${normalized}. تأكد من تشغيل تطبيق IP Webcam على نفس شبكة الواي فاي أو عدّل عنوان IP.`
+                : `Could not reach Mobile Camera at ${normalized}. Make sure IP Webcam is running on the same Wi-Fi network or edit the URL.`)
+          );
+          return;
+        }
+        verifiedMobileUrl = String(testJson.streamUrl);
+        setVerifiedMobileStreamUrl(verifiedMobileUrl);
+      } catch {
+        setStatus('error');
+        setErrorMessage(
+          isAr
+            ? 'تعذر فحص اتصال كاميرا الهاتف. تحقق من الاتصال بالخادم المحلي.'
+            : 'Failed to test Mobile Camera connection. Check your local server connection.'
+        );
+        return;
+      }
+    }
+
     setStatus('initializing');
 
     // 1. Request authenticated short-lived HMAC session token from Next.js
@@ -276,6 +366,7 @@ export default function LiveExerciseTracker({
       });
       const json = await res.json();
       if (!res.ok || !json?.success || !json?.wsUrl || !json?.token) {
+        cleanupMediaAndSocket();
         setStatus('error');
         setErrorMessage(
           json?.error ||
@@ -292,6 +383,7 @@ export default function LiveExerciseTracker({
       };
       activeExerciseIdRef.current = startData.exerciseId;
     } catch {
+      cleanupMediaAndSocket();
       setStatus('error');
       setErrorMessage(
         isAr
@@ -301,56 +393,58 @@ export default function LiveExerciseTracker({
       return;
     }
 
-    // 2. Request browser camera permission (video only, never recorded)
-    setStatus('requesting_camera');
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setStatus('error');
-      setErrorMessage(
-        isAr
-          ? 'المتصفح لا يدعم الوصول إلى الكاميرا (getUserMedia غير متاح).'
-          : 'This browser does not support camera access (getUserMedia unavailable).'
-      );
-      return;
-    }
+    // 2. For Laptop Camera only, request browser camera permission (independent of Mobile Camera)
+    if (cameraSource === 'laptop') {
+      setStatus('requesting_camera');
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        setStatus('error');
+        setErrorMessage(
+          isAr
+            ? 'المتصفح لا يدعم الوصول إلى الكاميرا (getUserMedia غير متاح).'
+            : 'This browser does not support camera access (getUserMedia unavailable).'
+        );
+        return;
+      }
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 640 },
-          height: { ideal: 480 },
-          facingMode: 'user',
-        },
-        audio: false,
-      });
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => {});
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+            facingMode: 'user',
+          },
+          audio: false,
+        });
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play().catch(() => {});
+        }
+      } catch (err: unknown) {
+        cleanupMediaAndSocket();
+        setStatus('error');
+        const name = err instanceof DOMException ? err.name : '';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          setErrorMessage(
+            isAr
+              ? 'تم رفض إذن الكاميرا. يرجى السماح بالوصول للكاميرا من إعدادات المتصفح ثم المحاولة مجدداً.'
+              : 'Camera permission was denied. Please allow camera access in your browser settings and try again.'
+          );
+        } else if (name === 'NotFoundError') {
+          setErrorMessage(
+            isAr
+              ? 'لم يتم العثور على كاميرا متصلة بهذا الجهاز.'
+              : 'No camera device was found on this machine.'
+          );
+        } else {
+          setErrorMessage(
+            isAr
+              ? 'تعذر تشغيل الكاميرا. تأكد من عدم استخدامها في تطبيق آخر.'
+              : 'Could not start the camera. Make sure no other app is locking it.'
+          );
+        }
+        return;
       }
-    } catch (err: unknown) {
-      cleanupMediaAndSocket();
-      setStatus('error');
-      const name = err instanceof DOMException ? err.name : '';
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-        setErrorMessage(
-          isAr
-            ? 'تم رفض إذن الكاميرا. يرجى السماح بالوصول للكاميرا من إعدادات المتصفح ثم المحاولة مجدداً.'
-            : 'Camera permission was denied. Please allow camera access in your browser settings and try again.'
-        );
-      } else if (name === 'NotFoundError') {
-        setErrorMessage(
-          isAr
-            ? 'لم يتم العثور على كاميرا متصلة بهذا الجهاز.'
-            : 'No camera device was found on this machine.'
-        );
-      } else {
-        setErrorMessage(
-          isAr
-            ? 'تعذر تشغيل الكاميرا. تأكد من عدم استخدامها في تطبيق آخر.'
-            : 'Could not start the camera. Make sure no other app is locking it.'
-        );
-      }
-      return;
     }
 
     // 3. Connect WebSocket to the local Python FastAPI CV service
@@ -364,7 +458,11 @@ export default function LiveExerciseTracker({
         const msg = JSON.parse(String(event.data));
         if (msg.type === 'session_started') {
           setStatus('tracking');
-          startFrameCaptureLoop(ws);
+          if (cameraSource === 'mobile' && verifiedMobileUrl) {
+            startMobileFrameCaptureLoop(ws, verifiedMobileUrl);
+          } else {
+            startFrameCaptureLoop(ws);
+          }
           return;
         }
         if (msg.type === 'frame_update' && msg.update) {
@@ -451,6 +549,7 @@ export default function LiveExerciseTracker({
 
   const isTracking = status === 'tracking';
   const isBusy =
+    status === 'testing_mobile_camera' ||
     status === 'initializing' ||
     status === 'requesting_camera' ||
     status === 'connecting' ||
@@ -490,26 +589,110 @@ export default function LiveExerciseTracker({
         </span>
       </div>
 
-      {/* Side Selector before starting */}
+      {/* Camera Source & Side Selector before starting */}
       {status === 'idle' || status === 'error' || status === 'saved' ? (
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="font-semibold text-slate-600 dark:text-slate-300">
-            {isAr ? 'الجانب المستهدف:' : 'Tracked Side:'}
-          </span>
-          {(['right', 'left'] as const).map((opt) => (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-semibold text-slate-600 dark:text-slate-300">
+              {isAr ? 'مصدر الكاميرا:' : 'Camera Source:'}
+            </span>
             <button
-              key={opt}
               type="button"
-              onClick={() => setSide(opt)}
-              className={`px-3 py-1 rounded-lg font-bold border transition-colors ${
-                side === opt
+              onClick={() => {
+                setCameraSource('laptop');
+                setErrorMessage(null);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-bold border transition-colors ${
+                cameraSource === 'laptop'
                   ? 'border-raha-gold-500 bg-raha-gold-500 text-slate-950'
                   : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300'
               }`}
             >
-              {opt === 'right' ? (isAr ? 'اليمين' : 'Right') : isAr ? 'اليسار' : 'Left'}
+              <Laptop className="w-3.5 h-3.5" />
+              <span>{isAr ? 'كاميرا الجهاز' : 'Laptop Camera'}</span>
             </button>
-          ))}
+
+            <button
+              type="button"
+              onClick={() => {
+                setCameraSource('mobile');
+                if (!mobileCameraUrl.trim()) {
+                  setMobileCameraUrl(resolveDefaultMobileCameraUrl());
+                }
+                setErrorMessage(null);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-bold border transition-colors ${
+                cameraSource === 'mobile'
+                  ? 'border-raha-gold-500 bg-raha-gold-500 text-slate-950'
+                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+              }`}
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              <span>{isAr ? 'كاميرا الهاتف (IP Webcam)' : 'Mobile Camera (IP Webcam)'}</span>
+            </button>
+          </div>
+
+          {cameraSource === 'mobile' && (
+            <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-slate-600 dark:text-slate-300">
+                  <span className="font-semibold">
+                    {isAr ? 'رابط البث الافتراضي (تجريبي محلي): ' : 'Stream URL (local demo): '}
+                  </span>
+                  <code className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200">
+                    {mobileCameraUrl}
+                  </code>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingMobileUrl((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-raha-gold-600 dark:text-raha-gold-400 hover:underline"
+                >
+                  <Pencil className="w-3 h-3" />
+                  <span>{editingMobileUrl ? (isAr ? 'إخفاء' : 'Done') : isAr ? 'تعديل الرابط' : 'Edit URL'}</span>
+                </button>
+              </div>
+
+              {editingMobileUrl && (
+                <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                  <input
+                    type="url"
+                    value={mobileCameraUrl}
+                    onChange={(e) => setMobileCameraUrl(e.target.value)}
+                    placeholder={resolveDefaultMobileCameraUrl()}
+                    className="flex-1 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-xs text-slate-900 dark:text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setMobileCameraUrl(resolveDefaultMobileCameraUrl())}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+                  >
+                    {isAr ? 'استعادة الافتراضي' : 'Reset Default'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-semibold text-slate-600 dark:text-slate-300">
+              {isAr ? 'الجانب المستهدف:' : 'Tracked Side:'}
+            </span>
+            {(['right', 'left'] as const).map((opt) => (
+              <button
+                key={opt}
+                type="button"
+                onClick={() => setSide(opt)}
+                className={`px-3 py-1 rounded-lg font-bold border transition-colors ${
+                  side === opt
+                    ? 'border-raha-gold-500 bg-raha-gold-500 text-slate-950'
+                    : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                {opt === 'right' ? (isAr ? 'اليمين' : 'Right') : isAr ? 'اليسار' : 'Left'}
+              </button>
+            ))}
+          </div>
         </div>
       ) : null}
 
@@ -521,11 +704,23 @@ export default function LiveExerciseTracker({
             playsInline
             muted
             className={`w-full h-full object-cover ${
-              status === 'tracking' || status === 'connecting' || status === 'finalizing'
+              cameraSource === 'laptop' &&
+              (status === 'tracking' || status === 'connecting' || status === 'finalizing')
                 ? 'block'
                 : 'hidden'
             }`}
           />
+          {cameraSource === 'mobile' &&
+            verifiedMobileStreamUrl &&
+            (status === 'tracking' || status === 'connecting' || status === 'finalizing') && (
+              // Native MJPEG preview from local IP Webcam stream
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={verifiedMobileStreamUrl}
+                alt="Mobile Camera Live Stream"
+                className="w-full h-full object-cover"
+              />
+            )}
           <canvas ref={canvasRef} className="hidden" />
 
           {!(status === 'tracking' || status === 'connecting' || status === 'finalizing') && (
@@ -534,6 +729,8 @@ export default function LiveExerciseTracker({
                 <>
                   <Loader2 className="w-8 h-8 text-raha-gold-500 animate-spin mx-auto" />
                   <p className="text-xs font-semibold text-slate-200">
+                    {status === 'testing_mobile_camera' &&
+                      (isAr ? 'جاري اختبار اتصال كاميرا الهاتف...' : 'Testing Mobile Camera stream...')}
                     {status === 'initializing' &&
                       (isAr ? 'جاري التحقق من التمرين الموصوف...' : 'Authorizing assigned exercise...')}
                     {status === 'requesting_camera' &&
@@ -546,9 +743,13 @@ export default function LiveExerciseTracker({
                 <>
                   <Camera className="w-9 h-9 mx-auto opacity-70" />
                   <p className="text-xs">
-                    {isAr
-                      ? 'اضغط "بدء التتبع" لتشغيل الكاميرا والبدء.'
-                      : 'Click "Start" to enable your camera and begin real-time tracking.'}
+                    {cameraSource === 'mobile'
+                      ? isAr
+                        ? 'اضغط "بدء التتبع" لفحص بث IP Webcam وبدء التتبع المباشر.'
+                        : 'Click "Start" to test the IP Webcam stream and begin live tracking.'
+                      : isAr
+                        ? 'اضغط "بدء التتبع" لتشغيل الكاميرا والبدء.'
+                        : 'Click "Start" to enable your camera and begin real-time tracking.'}
                   </p>
                 </>
               )}
