@@ -353,11 +353,11 @@ class ExerciseSessionEngine:
 
         resolved_view = self._resolve_camera_view(pose_res)
         # If neither session nor pose detector classified the view (UNKNOWN),
-        # fall back to the exercise's primary configured view for specialized analyzers
-        # so real MediaPipe frames are not silently dropped.
+        # fall back to the exercise's primary configured view so real MediaPipe
+        # live frames are not silently blocked, while explicit incompatible views
+        # (e.g. FRONT on a side-only exercise) are still strictly rejected.
         if (
             resolved_view == CameraView.UNKNOWN
-            and self._specialized_analyzer is not None
             and self._config.required_camera_views
         ):
             resolved_view = self._config.required_camera_views[0]
@@ -485,6 +485,57 @@ class ExerciseSessionEngine:
                 },
             )
 
+        # Generic exercise path (17 built-in exercises driven by RepetitionCounter)
+        phase_map = {
+            MovementPhase.IDLE: "START",
+            MovementPhase.START: "START",
+            MovementPhase.MOVING_TO_PEAK: "MOVING",
+            MovementPhase.PEAK: "PEAK",
+            MovementPhase.HOLDING_STRETCH: "PEAK",
+            MovementPhase.RETURNING: "RETURN",
+            MovementPhase.COMPLETED: "COMPLETED",
+            MovementPhase.INTERRUPTED: "START",
+        }
+        mapped_phase = phase_map.get(phase_update.phase, "START")
+
+        generic_angles: dict[str, float] = {}
+        if primary_angle is not None and primary_angle.is_valid and primary_angle.angle_degrees is not None:
+            generic_angles[self._primary_joint] = round(float(primary_angle.angle_degrees), 2)
+
+        primary_rule = next(
+            (r for r in self._config.joint_angle_rules if r.role == "primary"),
+            self._config.joint_angle_rules[0],
+        )
+        generic_targets: dict[str, dict[str, float]] = {
+            self._primary_joint: {
+                "start_min": float(primary_rule.start_angle_min),
+                "start_max": float(primary_rule.start_angle_max),
+                "peak_min": float(primary_rule.peak_angle_min),
+                "peak_max": float(primary_rule.peak_angle_max),
+            }
+        }
+
+        generic_feedback: list[str] = []
+        if not pose_res.detected or not phase_update.is_frame_valid:
+            generic_feedback.append("Step clearly into frame so the target joint is visible.")
+        elif mapped_phase == "START":
+            generic_feedback.append(f"Begin {self._config.exercise_name} smoothly within target range.")
+        elif mapped_phase == "MOVING":
+            generic_feedback.append("Continue moving with steady, controlled tempo.")
+        elif mapped_phase == "PEAK":
+            generic_feedback.append("Target peak reached — return slowly with control.")
+        elif mapped_phase == "RETURN":
+            generic_feedback.append("Return smoothly to the starting position.")
+        elif mapped_phase == "COMPLETED":
+            generic_feedback.append("Repetition completed! Maintain controlled rhythm.")
+
+        total_generic_reps = phase_update.valid_repetitions + phase_update.invalid_repetitions
+        generic_consistency = (
+            round(100.0 * phase_update.valid_repetitions / total_generic_reps, 1)
+            if total_generic_reps > 0
+            else 100.0
+        )
+
         return SessionFrameUpdate(
             session_id=self._session_id,
             exercise_id=self._config.exercise_id,
@@ -502,9 +553,26 @@ class ExerciseSessionEngine:
             hold_duration_sec=phase_update.hold_duration_sec,
             rep_completed_this_frame=phase_update.rep_completed_this_frame,
             warnings=frame_warnings,
+            specialized_phase=mapped_phase,
+            joint_angles=generic_angles,
+            target_ranges=generic_targets,
+            form_score=generic_consistency if phase_update.is_frame_valid else None,
+            feedback_messages=generic_feedback,
             tracking_confidence=round(float(pose_res.overall_confidence), 3),
+            has_technique_warning=False,
             overlay_landmarks=overlay_landmarks,
             camera_positioning_instructions=self._config.camera_positioning_instructions,
+            diagnostics={
+                "exercise_id": self._config.exercise_id,
+                "analyzer_status": "active" if phase_update.is_frame_valid else "waiting_for_visible_landmarks",
+                "selected_side": self._side,
+                "camera_view": resolved_view.value,
+                "camera_view_supported": True,
+                "phase": mapped_phase,
+                "landmark_confidence": round(float(pose_res.overall_confidence), 3),
+                "last_transition_reason": f"phase={mapped_phase} ({self._primary_joint}={generic_angles.get(self._primary_joint, '--')}°)",
+                "rejection_reason": frame_warnings[0].message if frame_warnings else None,
+            },
         )
 
     def process_frame_stream(

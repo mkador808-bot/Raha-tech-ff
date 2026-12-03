@@ -390,20 +390,31 @@ export default function WorkspacePage() {
                         onChange={(e) => setNewExCanonicalId(e.target.value)}
                         className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                       >
-                        <option value="wall_push_ups">1. Wall Push-Ups — Advanced AI (wall_push_ups)</option>
-                        <option value="shoulder_abduction">2. Shoulder Abduction — Advanced AI (shoulder_abduction)</option>
-                        <option value="standing_march">3. Standing March — Advanced AI (standing_march)</option>
-                        <option value="ELBOW_EXTENSION">4. Elbow Extension — Advanced AI (ELBOW_EXTENSION)</option>
-                        <option value="seated_knee_extension">Seated Knee Extension (seated_knee_extension)</option>
-                        <option value="straight_leg_raise">Straight Leg Raise (straight_leg_raise)</option>
-                        <option value="supported_squat">Supported Squat (supported_squat)</option>
-                        <option value="standing_hip_abduction">Standing Hip Abduction (standing_hip_abduction)</option>
-                        <option value="standing_knee_flexion">Standing Knee Flexion (standing_knee_flexion)</option>
-                        <option value="shoulder_flexion">Shoulder Flexion (shoulder_flexion)</option>
-                        <option value="biceps_curl">Biceps Curl (biceps_curl)</option>
-                        <option value="glute_bridge">Glute Bridge (glute_bridge)</option>
-                        <option value="heel_raises">Heel Raises (heel_raises)</option>
-                        <option value="seated_marching">Seated Marching (seated_marching)</option>
+                        <optgroup label="Dedicated Biomechanical AI (4 Core)">
+                          <option value="wall_push_ups">1. Wall Push-Ups (wall_push_ups)</option>
+                          <option value="shoulder_abduction">2. Shoulder Abduction (shoulder_abduction)</option>
+                          <option value="standing_march">3. Standing March (standing_march)</option>
+                          <option value="ELBOW_EXTENSION">4. Elbow Extension (ELBOW_EXTENSION)</option>
+                        </optgroup>
+                        <optgroup label="Full Built-In CV Library (17 Exercises)">
+                          <option value="seated_knee_extension">Seated Knee Extension (seated_knee_extension)</option>
+                          <option value="straight_leg_raise">Straight Leg Raise (straight_leg_raise)</option>
+                          <option value="supported_squat">Supported Squat (supported_squat)</option>
+                          <option value="standing_hip_abduction">Standing Hip Abduction (standing_hip_abduction)</option>
+                          <option value="standing_knee_flexion">Standing Knee Flexion (standing_knee_flexion)</option>
+                          <option value="heel_raises">Heel Raises (heel_raises)</option>
+                          <option value="glute_bridge">Glute Bridge (glute_bridge)</option>
+                          <option value="shoulder_flexion">Shoulder Flexion (shoulder_flexion)</option>
+                          <option value="ankle_pumps">Ankle Pumps (ankle_pumps)</option>
+                          <option value="seated_marching">Seated Marching (seated_marching)</option>
+                          <option value="clamshell">Clamshell (clamshell)</option>
+                          <option value="side_lying_leg_raise">Side-Lying Leg Raise (side_lying_leg_raise)</option>
+                          <option value="prone_hip_extension">Prone Hip Extension (prone_hip_extension)</option>
+                          <option value="seated_hamstring_stretch">Seated Hamstring Stretch (seated_hamstring_stretch)</option>
+                          <option value="standing_calf_stretch">Standing Calf Stretch (standing_calf_stretch)</option>
+                          <option value="biceps_curl">Biceps Curl (biceps_curl)</option>
+                          <option value="seated_shoulder_external_rotation">Seated Shoulder External Rotation (seated_shoulder_external_rotation)</option>
+                        </optgroup>
                       </select>
                     </div>
                     <div>

@@ -37,6 +37,10 @@ const ANGLE_LABEL_ANCHORS: ReadonlyArray<{
   label: string;
 }> = [
   { key: 'elbow', landmark: 'right_elbow', altLandmark: 'left_elbow', label: 'Elbow' },
+  { key: 'knee', landmark: 'right_knee', altLandmark: 'left_knee', label: 'Knee' },
+  { key: 'hip', landmark: 'right_hip', altLandmark: 'left_hip', label: 'Hip' },
+  { key: 'shoulder', landmark: 'right_shoulder', altLandmark: 'left_shoulder', label: 'Shoulder' },
+  { key: 'ankle', landmark: 'right_ankle', altLandmark: 'left_ankle', label: 'Ankle' },
   { key: 'shoulder_elevation', landmark: 'right_shoulder', altLandmark: 'left_shoulder', label: 'Sh Elev' },
   { key: 'back_alignment', landmark: 'right_hip', altLandmark: 'left_hip', label: 'Back' },
   { key: 'left_shoulder', landmark: 'left_shoulder', label: 'L Sh' },

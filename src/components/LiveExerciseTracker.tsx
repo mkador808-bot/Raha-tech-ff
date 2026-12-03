@@ -155,6 +155,10 @@ const PHASE_STEPS = ['START', 'MOVING', 'PEAK', 'RETURN', 'COMPLETED'] as const;
 function formatAngleLabel(key: string, isAr: boolean): string {
   const labels: Record<string, [string, string]> = {
     elbow: ['زاوية المرفق', 'Elbow'],
+    knee: ['زاوية الركبة', 'Knee'],
+    hip: ['زاوية الورك', 'Hip'],
+    shoulder: ['زاوية الكتف', 'Shoulder'],
+    ankle: ['زاوية الكاحل', 'Ankle'],
     shoulder_elevation: ['ارتفاع الكتف', 'Shoulder Elevation'],
     back_alignment: ['استقامة الظهر', 'Back Alignment'],
     left_shoulder: ['الكتف الأيسر', 'Left Shoulder'],
@@ -738,7 +742,10 @@ export default function LiveExerciseTracker({
   const currentPhase = useMemo(() => {
     const raw = (latestUpdate?.specialized_phase || latestUpdate?.phase || 'START').toUpperCase();
     if (PHASE_STEPS.includes(raw as (typeof PHASE_STEPS)[number])) return raw;
-    if (raw === 'IDLE') return 'START';
+    if (raw === 'IDLE' || raw === 'INTERRUPTED') return 'START';
+    if (raw === 'MOVING_TO_PEAK') return 'MOVING';
+    if (raw === 'HOLDING' || raw === 'HOLDING_STRETCH') return 'PEAK';
+    if (raw === 'RETURNING') return 'RETURN';
     return 'MOVING';
   }, [latestUpdate]);
 

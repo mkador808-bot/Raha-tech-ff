@@ -110,14 +110,17 @@ export async function POST(request: NextRequest) {
     const sessionId = `cv-${crypto.randomUUID()}`;
     const targetFps = 6;
     const exLower = authz.resolvedExerciseId.toLowerCase();
-    const defaultCameraView =
-      exLower === 'wall_push_ups' || exLower === 'wall_pushups'
-        ? 'side_right'
-        : exLower === 'shoulder_abduction' ||
-            exLower === 'standing_march' ||
-            exLower === 'elbow_extension'
-          ? 'front'
-          : 'unknown';
+    const frontViewExercises = new Set([
+      'shoulder_abduction',
+      'standing_march',
+      'elbow_extension',
+      'standing_hip_abduction',
+      'seated_marching',
+      'clamshell',
+      'side_lying_leg_raise',
+      'seated_shoulder_external_rotation',
+    ]);
+    const defaultCameraView = frontViewExercises.has(exLower) ? 'front' : 'side_right';
 
     let token: string;
     try {
