@@ -10,6 +10,16 @@ import {
   mapRomPointRow,
 } from '@/lib/supabase/repositories';
 import { invokePythonAI } from '@/lib/ai/python-bridge';
+import {
+  authorizePatientExerciseSession,
+  buildExercisePrescriptionInsert,
+  buildRehabilitationSessionInsert,
+  buildRomProgressPointInsert,
+  canReadBookingWorkspace,
+  mapRehabilitationSessionRow,
+  type BookingOwnershipRecord,
+  type PrescriptionRecord,
+} from '@/lib/rehabilitation/session-persistence';
 
 export async function GET(
   _request: NextRequest,
@@ -33,6 +43,20 @@ export async function GET(
     }
     if (!bookingRow) {
       return NextResponse.json({ success: false, error: 'Booking not found' }, { status: 404 });
+    }
+
+    const ownership: BookingOwnershipRecord = {
+      id: String(bookingRow.id),
+      patient_id: String(bookingRow.patient_id),
+      doctor_id: String(bookingRow.doctor_id),
+      status: bookingRow.status ? String(bookingRow.status) : undefined,
+    };
+
+    if (!canReadBookingWorkspace(auth.user, ownership)) {
+      return NextResponse.json(
+        { success: false, error: 'You are not authorized to view this workspace.' },
+        { status: 403 }
+      );
     }
 
     const [booking] = await hydrateBookings(supabase, [bookingRow as Record<string, unknown>]);
@@ -75,7 +99,7 @@ export async function GET(
       supabase
         .from('clinical_reports')
         .select('*')
-        .eq('booking_id', bookingId)
+        .eq('patient_id', booking.patientId)
         .order('created_at', { ascending: false }),
     ]);
 
@@ -99,7 +123,9 @@ export async function GET(
       reports: (reportRows ?? []).map((r) => mapMedicalReportRow(r as Record<string, unknown>)),
       pendingReportStatuses,
       feedbacks: (feedbackRows ?? []).map((r) => mapFeedbackRow(r as Record<string, unknown>)),
-      sessions: sessionRows ?? [],
+      sessions: (sessionRows ?? []).map((r) =>
+        mapRehabilitationSessionRow(r as Record<string, unknown>)
+      ),
       clinicalReports: clinicalReportRows ?? [],
     });
   } catch (error: unknown) {
@@ -117,7 +143,7 @@ export async function POST(
     if (auth.errorResponse) return auth.errorResponse;
 
     const { bookingId } = await params;
-    const body = await request.json();
+    const body = (await request.json()) as Record<string, unknown>;
     const action = String(body?.action ?? '');
 
     const supabase = await createSupabaseServerClient();
@@ -131,46 +157,48 @@ export async function POST(
       return NextResponse.json({ success: false, error: 'Booking not found' }, { status: 404 });
     }
 
+    const bookingOwnership: BookingOwnershipRecord = {
+      id: String(bookingRow.id),
+      patient_id: String(bookingRow.patient_id),
+      doctor_id: String(bookingRow.doctor_id),
+      status: bookingRow.status ? String(bookingRow.status) : undefined,
+    };
+
     if (action === 'add_exercise') {
-      if (auth.user.role !== 'doctor') {
+      if (auth.user.role !== 'doctor' || bookingOwnership.doctor_id !== auth.user.id) {
         return NextResponse.json(
           { success: false, error: 'Only the treating doctor can prescribe exercises.' },
           { status: 403 }
         );
       }
 
+      const insertPayload = buildExercisePrescriptionInsert({
+        bookingId,
+        patientId: bookingOwnership.patient_id,
+        doctorId: auth.user.id,
+        body,
+      });
+
       const { data, error } = await supabase
         .from('exercise_prescriptions')
-        .insert({
-          booking_id: bookingId,
-          patient_id: bookingRow.patient_id,
-          doctor_id: auth.user.id,
-          exercise_code: body.exerciseCode || null,
-          title_ar: String(body.titleAr ?? '').trim(),
-          title_en: String(body.titleEn ?? body.titleAr ?? '').trim(),
-          target_area: String(body.targetArea ?? 'الركبة').trim(),
-          target_joint: String(body.targetJoint ?? 'knee').trim(),
-          repetitions: Math.max(1, Number(body.repetitions) || 10),
-          sets: Math.max(1, Number(body.sets) || 3),
-          frequency: String(body.frequency ?? 'يومياً').trim(),
-          instruction_steps_ar: Array.isArray(body.instructionStepsAr) ? body.instructionStepsAr : [],
-          instruction_steps_en: Array.isArray(body.instructionStepsEn) ? body.instructionStepsEn : [],
-          image_urls: Array.isArray(body.imageUrls) ? body.imageUrls : [],
-          target_rom_angle: Math.max(0, Number(body.targetRomAngle) || 60),
-          caution_notes_ar: String(body.cautionNotesAr ?? ''),
-          caution_notes_en: String(body.cautionNotesEn ?? ''),
-        })
+        .insert(insertPayload)
         .select('*')
         .single();
 
       if (error || !data) {
-        return NextResponse.json({ success: false, error: error?.message || 'Failed to add exercise' }, { status: 400 });
+        return NextResponse.json(
+          { success: false, error: error?.message || 'Failed to add exercise' },
+          { status: 400 }
+        );
       }
-      return NextResponse.json({ success: true, exercise: mapExerciseRow(data as Record<string, unknown>) });
+      return NextResponse.json({
+        success: true,
+        exercise: mapExerciseRow(data as Record<string, unknown>),
+      });
     }
 
     if (action === 'add_feedback') {
-      if (auth.user.role !== 'patient') {
+      if (auth.user.role !== 'patient' || bookingOwnership.patient_id !== auth.user.id) {
         return NextResponse.json(
           { success: false, error: 'Only the patient can submit post-session feedback.' },
           { status: 403 }
@@ -209,7 +237,10 @@ export async function POST(
         .single();
 
       if (error || !data) {
-        return NextResponse.json({ success: false, error: error?.message || 'Failed to save feedback' }, { status: 400 });
+        return NextResponse.json(
+          { success: false, error: error?.message || 'Failed to save feedback' },
+          { status: 400 }
+        );
       }
 
       return NextResponse.json({
@@ -220,7 +251,7 @@ export async function POST(
     }
 
     if (action === 'approve_report') {
-      if (auth.user.role !== 'doctor') {
+      if (auth.user.role !== 'doctor' || bookingOwnership.doctor_id !== auth.user.id) {
         return NextResponse.json(
           { success: false, error: 'Only the treating doctor can approve medical reports.' },
           { status: 403 }
@@ -241,47 +272,111 @@ export async function POST(
         .single();
 
       if (error || !data) {
-        return NextResponse.json({ success: false, error: error?.message || 'Failed to approve report' }, { status: 400 });
+        return NextResponse.json(
+          { success: false, error: error?.message || 'Failed to approve report' },
+          { status: 400 }
+        );
       }
-      return NextResponse.json({ success: true, report: mapMedicalReportRow(data as Record<string, unknown>) });
+      return NextResponse.json({
+        success: true,
+        report: mapMedicalReportRow(data as Record<string, unknown>),
+      });
     }
 
     if (action === 'add_rom') {
-      const { data, error } = await supabase
-        .from('rom_progress_points')
-        .insert({
-          booking_id: bookingId,
-          patient_id: bookingRow.patient_id,
-          recorded_date: body.date || new Date().toISOString().split('T')[0],
-          session_number: Math.max(1, Number(body.sessionNumber) || 1),
-          measured_angle: Number(body.measuredAngle) || 0,
-          target_angle: Number(body.targetAngle) || 80,
-          joint_name: String(body.jointName ?? 'Target Joint'),
-        })
-        .select('*')
-        .single();
-
-      if (error || !data) {
-        return NextResponse.json({ success: false, error: error?.message || 'Failed to record ROM' }, { status: 400 });
-      }
-      return NextResponse.json({ success: true, point: mapRomPointRow(data as Record<string, unknown>) });
-    }
-
-    if (action === 'add_session') {
-      if (auth.user.role !== 'patient') {
+      if (!canReadBookingWorkspace(auth.user, bookingOwnership)) {
         return NextResponse.json(
-          { success: false, error: 'Only the patient can record a rehabilitation session.' },
+          { success: false, error: 'Not authorized to record ROM for this booking.' },
           { status: 403 }
         );
       }
 
-      const exerciseId = String(body.exerciseId ?? 'seated_knee_extension');
+      const romInsert = buildRomProgressPointInsert({
+        bookingId,
+        patientId: bookingOwnership.patient_id,
+        sessionDate: body.date ? String(body.date) : null,
+        sessionNumber: Math.max(1, Number(body.sessionNumber) || 1),
+        measuredAngle: Number(body.measuredAngle) || 0,
+        targetAngle: body.targetAngle !== undefined ? Number(body.targetAngle) : 80,
+        jointName: String(body.jointName ?? 'Target Joint'),
+      });
+
+      const { data, error } = await supabase
+        .from('rom_progress_points')
+        .insert(romInsert)
+        .select('*')
+        .single();
+
+      if (error || !data) {
+        return NextResponse.json(
+          { success: false, error: error?.message || 'Failed to record ROM' },
+          { status: 400 }
+        );
+      }
+      return NextResponse.json({
+        success: true,
+        point: mapRomPointRow(data as Record<string, unknown>),
+      });
+    }
+
+    if (action === 'add_session') {
+      const requestedPrescriptionId = String(body.prescriptionId ?? '').trim();
+      let prescription: PrescriptionRecord | null = null;
+
+      if (requestedPrescriptionId) {
+        const { data: rxRow } = await supabase
+          .from('exercise_prescriptions')
+          .select(
+            'id, booking_id, patient_id, doctor_id, canonical_exercise_id, title_ar, title_en, target_area, target_joint, target_rom_angle'
+          )
+          .eq('id', requestedPrescriptionId)
+          .eq('booking_id', bookingId)
+          .maybeSingle();
+
+        if (rxRow) {
+          prescription = {
+            id: String(rxRow.id),
+            booking_id: String(rxRow.booking_id),
+            patient_id: String(rxRow.patient_id),
+            doctor_id: String(rxRow.doctor_id),
+            canonical_exercise_id: rxRow.canonical_exercise_id
+              ? String(rxRow.canonical_exercise_id)
+              : null,
+            title_ar: String(rxRow.title_ar ?? ''),
+            title_en: String(rxRow.title_en ?? ''),
+            target_area: rxRow.target_area ? String(rxRow.target_area) : undefined,
+            target_joint: rxRow.target_joint ? String(rxRow.target_joint) : undefined,
+            target_rom_angle:
+              rxRow.target_rom_angle !== null && rxRow.target_rom_angle !== undefined
+                ? Number(rxRow.target_rom_angle)
+                : null,
+          };
+        }
+      }
+
+      const authz = authorizePatientExerciseSession({
+        actor: auth.user,
+        booking: bookingOwnership,
+        prescription,
+        requestedPrescriptionId,
+        requestedExerciseId: body.exerciseId ? String(body.exerciseId) : null,
+      });
+
+      if (!authz.ok) {
+        return NextResponse.json(
+          { success: false, error: authz.error },
+          { status: authz.status }
+        );
+      }
+
       const evalRes = await invokePythonAI<Record<string, unknown>>('evaluate_session', {
-        exercise_id: exerciseId,
+        exercise_id: authz.resolvedExerciseId,
         angles: Array.isArray(body.angles) ? body.angles : [],
-        measured_rom_deg: Number(body.measuredRomDeg ?? 0),
-        target_rom_deg: Number(body.targetRomDeg ?? 80),
-        reps_completed: Number(body.repsCompleted ?? 0),
+        measured_rom_deg: Number(body.measuredRomDeg ?? body.averageRom ?? 0),
+        target_rom_deg: Number(
+          body.targetRomDeg ?? authz.prescription.target_rom_angle ?? 80
+        ),
+        reps_completed: Number(body.validRepetitions ?? body.repsCompleted ?? 0),
         pain_level: Number(body.painLevel ?? 0),
         symptoms_text: String(body.symptomsText ?? ''),
       });
@@ -294,59 +389,71 @@ export async function POST(
       }
 
       const aiData = evalRes.data;
+      const sessionInsert = buildRehabilitationSessionInsert({
+        booking: bookingOwnership,
+        prescription: authz.prescription,
+        resolvedExerciseId: authz.resolvedExerciseId,
+        body,
+        aiEvaluation: aiData,
+      });
+
       const { data: sessionRow, error: sessErr } = await supabase
         .from('rehabilitation_sessions')
-        .insert({
-          booking_id: bookingId,
-          patient_id: auth.user.id,
-          doctor_id: bookingRow.doctor_id,
-          exercise_code: exerciseId,
-          exercise_name: String(aiData.exercise_name ?? exerciseId),
-          duration_sec: Math.max(0, Number(body.durationSec ?? 120)),
-          total_reps: Math.max(0, Number(aiData.reps_completed ?? 0)),
-          valid_reps: Math.max(0, Number(aiData.reps_completed ?? 0)),
-          average_rom_deg: Number(aiData.measured_rom_deg ?? 0),
-          max_rom_deg: Number(aiData.measured_rom_deg ?? 0),
-          movement_quality_grade: String(aiData.movement_quality_grade ?? 'fair'),
-          pain_score_post: Number(body.painLevel ?? 0),
-          review_status: 'draft_pending_clinician_review',
-          ai_summary: aiData,
-        })
+        .insert(sessionInsert)
         .select('*')
         .single();
 
-      if (sessErr) {
-        return NextResponse.json({ success: false, error: sessErr.message }, { status: 400 });
+      if (sessErr || !sessionRow) {
+        return NextResponse.json(
+          { success: false, error: sessErr?.message || 'Failed to save rehabilitation session' },
+          { status: 400 }
+        );
       }
 
-      // Also append ROM progress point when measured ROM > 0
-      const measuredRom = Number(aiData.measured_rom_deg ?? 0);
-      if (measuredRom > 0) {
+      // Append ROM progress point when estimated ROM > 0
+      const measuredRom = sessionInsert.average_rom;
+      let romPoint = null;
+      if (measuredRom !== null && measuredRom > 0) {
         const { count } = await supabase
           .from('rom_progress_points')
           .select('*', { count: 'exact', head: true })
           .eq('booking_id', bookingId);
-        await supabase.from('rom_progress_points').insert({
-          booking_id: bookingId,
-          patient_id: auth.user.id,
-          session_id: sessionRow.id,
-          recorded_date: new Date().toISOString().split('T')[0],
-          session_number: (count ?? 0) + 1,
-          measured_angle: measuredRom,
-          target_angle: Number(aiData.target_rom_deg ?? 80),
-          joint_name: String(aiData.exercise_name ?? exerciseId),
+
+        const romInsert = buildRomProgressPointInsert({
+          bookingId,
+          patientId: auth.user.id,
+          sessionId: String(sessionRow.id),
+          sessionNumber: (count ?? 0) + 1,
+          measuredAngle: measuredRom,
+          targetAngle:
+            aiData.target_rom_deg !== undefined
+              ? Number(aiData.target_rom_deg)
+              : authz.prescription.target_rom_angle ?? null,
+          jointName: authz.prescription.target_joint || sessionInsert.exercise_name,
+          provenance: 'estimated_2d_cv',
         });
+
+        const { data: romRow } = await supabase
+          .from('rom_progress_points')
+          .insert(romInsert)
+          .select('*')
+          .single();
+
+        if (romRow) {
+          romPoint = mapRomPointRow(romRow as Record<string, unknown>);
+        }
       }
 
       return NextResponse.json({
         success: true,
-        session: sessionRow,
+        session: mapRehabilitationSessionRow(sessionRow as Record<string, unknown>),
+        romPoint,
         evaluation: aiData,
       });
     }
 
     if (action === 'generate_report') {
-      if (auth.user.role !== 'doctor') {
+      if (auth.user.role !== 'doctor' || bookingOwnership.doctor_id !== auth.user.id) {
         return NextResponse.json(
           { success: false, error: 'Only the treating doctor can generate clinical reports.' },
           { status: 403 }
@@ -354,7 +461,7 @@ export async function POST(
       }
 
       const repRes = await invokePythonAI<Record<string, unknown>>('generate_report', {
-        patient_id: bookingRow.patient_id,
+        patient_id: bookingOwnership.patient_id,
         exercise_id: String(body.exerciseId ?? 'seated_knee_extension'),
         total_reps: Number(body.totalReps ?? 10),
         valid_reps: Number(body.validReps ?? 9),
@@ -370,15 +477,18 @@ export async function POST(
         );
       }
 
+      const reportPayload = repRes.data;
       const { data: reportRow, error: repErr } = await supabase
         .from('clinical_reports')
         .insert({
-          booking_id: bookingId,
-          patient_id: bookingRow.patient_id,
+          patient_id: bookingOwnership.patient_id,
           doctor_id: auth.user.id,
           report_type: 'rehabilitation_session',
           review_status: 'draft_pending_clinician_review',
-          payload: repRes.data,
+          measurements: reportPayload,
+          patient_reported_information: {},
+          warnings: Array.isArray(reportPayload.warnings) ? reportPayload.warnings : [],
+          ai_generated_interpretation: String(reportPayload.summary ?? ''),
         })
         .select('*')
         .single();

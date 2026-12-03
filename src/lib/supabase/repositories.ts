@@ -120,7 +120,7 @@ export function mapExerciseRow(row: Record<string, unknown>): ExercisePrescripti
 
 export function mapRomPointRow(row: Record<string, unknown>): RomProgressPoint {
   return {
-    date: String(row.recorded_date ?? ''),
+    date: String(row.session_date ?? row.recorded_date ?? ''),
     sessionNumber: Number(row.session_number ?? 1),
     measuredAngle: Number(row.measured_angle ?? 0),
     targetAngle: Number(row.target_angle ?? 0),
@@ -135,7 +135,7 @@ export function mapMedicalReportRow(row: Record<string, unknown>): MedicalReport
     patientId: String(row.patient_id),
     doctorId: String(row.doctor_id),
     documentType: (row.document_type as MedicalReportRecord['documentType']) ?? 'report',
-    fileUrl: String(row.file_path ?? ''),
+    fileUrl: String(row.storage_path ?? row.file_path ?? ''),
     fileName: String(row.file_name ?? ''),
     aiPreliminaryAnalysis: String(row.ai_preliminary_analysis ?? ''),
     doctorComments: row.doctor_comments ? String(row.doctor_comments) : undefined,
