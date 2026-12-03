@@ -146,19 +146,87 @@ test('IP modal flow: open, invalid IP, cancel, failed connection + retry, succes
   assert.equal(nextSessionPrompt.activeSessionStreamUrl, null);
 });
 
+function stripJsComments(source) {
+  let out = '';
+  let i = 0;
+  let quote = null;
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && i + 1 < source.length) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    // Single-line comment
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < source.length && source[i] !== '\n') i += 1;
+      continue;
+    }
+
+    // Block comment (including JSDoc)
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 test('entered mobile camera IP is never persisted to localStorage, sessionStorage, or cookies', () => {
-  const mobileCameraSrc = fs.readFileSync(
-    path.resolve('src/lib/rehabilitation/mobile-camera.ts'),
-    'utf8'
+  // Self-check: comment stripper ignores comments but catches real executable storage access
+  assert.doesNotMatch(
+    stripJsComments('// never use localStorage, sessionStorage, or document.cookie\nconst x = 1;'),
+    /\blocalStorage\b|\bsessionStorage\b|\bdocument\s*\.\s*cookie\b/
   );
-  const trackerSrc = fs.readFileSync(
-    path.resolve('src/components/LiveExerciseTracker.tsx'),
-    'utf8'
+  assert.match(
+    stripJsComments("/* comment */ localStorage.setItem('ip', '10.171.240.122:8080');"),
+    /\blocalStorage\b/
   );
-  for (const src of [mobileCameraSrc, trackerSrc]) {
-    assert.doesNotMatch(src, /localStorage/);
-    assert.doesNotMatch(src, /sessionStorage/);
-    assert.doesNotMatch(src, /document\.cookie/);
+  assert.match(
+    stripJsComments("sessionStorage.setItem('ip', '10.171.240.122:8080');"),
+    /\bsessionStorage\b/
+  );
+  assert.match(
+    stripJsComments("document.cookie = 'mobile_ip=10.171.240.122:8080';"),
+    /\bdocument\s*\.\s*cookie\b/
+  );
+
+  const filesToCheck = [
+    'src/lib/rehabilitation/mobile-camera.ts',
+    'src/lib/rehabilitation/mobile-camera-modal.ts',
+    'src/components/LiveExerciseTracker.tsx',
+  ];
+
+  for (const relPath of filesToCheck) {
+    const raw = fs.readFileSync(path.resolve(relPath), 'utf8');
+    const codeOnly = stripJsComments(raw);
+    assert.doesNotMatch(codeOnly, /\blocalStorage\b/, `${relPath} must not access localStorage`);
+    assert.doesNotMatch(codeOnly, /\bsessionStorage\b/, `${relPath} must not access sessionStorage`);
+    assert.doesNotMatch(codeOnly, /\bdocument\s*\.\s*cookie\b/, `${relPath} must not access document.cookie`);
   }
 });
 
