@@ -391,7 +391,10 @@ export async function POST(
             { status: 403 }
           );
         }
-        if (summaryExerciseId && summaryExerciseId !== authz.resolvedExerciseId) {
+        if (
+          summaryExerciseId &&
+          summaryExerciseId.toLowerCase() !== authz.resolvedExerciseId.toLowerCase()
+        ) {
           return NextResponse.json(
             { success: false, error: 'CV session summary exercise does not match prescription.' },
             { status: 403 }

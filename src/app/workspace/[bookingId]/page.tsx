@@ -364,6 +364,7 @@ export default function WorkspacePage() {
                 <ExercisePlayer
                   key={ex.id}
                   exercise={ex}
+                  assignedExercises={exercises}
                   bookingId={bookingId}
                   userRole={role}
                   onSessionSaved={handleSessionSaved}
@@ -389,9 +390,10 @@ export default function WorkspacePage() {
                         onChange={(e) => setNewExCanonicalId(e.target.value)}
                         className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                       >
-                        <option value="wall_push_ups">Wall Push-Ups — Advanced AI (wall_push_ups)</option>
-                        <option value="shoulder_abduction">Shoulder Abduction — Advanced AI (shoulder_abduction)</option>
-                        <option value="standing_march">Standing March — Advanced AI (standing_march)</option>
+                        <option value="wall_push_ups">1. Wall Push-Ups — Advanced AI (wall_push_ups)</option>
+                        <option value="shoulder_abduction">2. Shoulder Abduction — Advanced AI (shoulder_abduction)</option>
+                        <option value="standing_march">3. Standing March — Advanced AI (standing_march)</option>
+                        <option value="ELBOW_EXTENSION">4. Elbow Extension — Advanced AI (ELBOW_EXTENSION)</option>
                         <option value="seated_knee_extension">Seated Knee Extension (seated_knee_extension)</option>
                         <option value="straight_leg_raise">Straight Leg Raise (straight_leg_raise)</option>
                         <option value="supported_squat">Supported Squat (supported_squat)</option>
@@ -399,7 +401,6 @@ export default function WorkspacePage() {
                         <option value="standing_knee_flexion">Standing Knee Flexion (standing_knee_flexion)</option>
                         <option value="shoulder_flexion">Shoulder Flexion (shoulder_flexion)</option>
                         <option value="biceps_curl">Biceps Curl (biceps_curl)</option>
-                        <option value="elbow_extension">Elbow Extension (elbow_extension)</option>
                         <option value="glute_bridge">Glute Bridge (glute_bridge)</option>
                         <option value="heel_raises">Heel Raises (heel_raises)</option>
                         <option value="seated_marching">Seated Marching (seated_marching)</option>

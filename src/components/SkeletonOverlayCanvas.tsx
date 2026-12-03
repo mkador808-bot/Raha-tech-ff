@@ -30,9 +30,15 @@ const SKELETON_EDGES: ReadonlyArray<[string, string]> = [
   ['right_knee', 'right_ankle'],
 ];
 
-const ANGLE_LABEL_ANCHORS: ReadonlyArray<{ key: string; landmark: string; label: string }> = [
-  { key: 'elbow', landmark: 'right_elbow', label: 'Elbow' },
-  { key: 'back_alignment', landmark: 'right_hip', label: 'Back' },
+const ANGLE_LABEL_ANCHORS: ReadonlyArray<{
+  key: string;
+  landmark: string;
+  altLandmark?: string;
+  label: string;
+}> = [
+  { key: 'elbow', landmark: 'right_elbow', altLandmark: 'left_elbow', label: 'Elbow' },
+  { key: 'shoulder_elevation', landmark: 'right_shoulder', altLandmark: 'left_shoulder', label: 'Sh Elev' },
+  { key: 'back_alignment', landmark: 'right_hip', altLandmark: 'left_hip', label: 'Back' },
   { key: 'left_shoulder', landmark: 'left_shoulder', label: 'L Sh' },
   { key: 'right_shoulder', landmark: 'right_shoulder', label: 'R Sh' },
   { key: 'left_elbow', landmark: 'left_elbow', label: 'L Elb' },
@@ -102,11 +108,14 @@ export default function SkeletonOverlayCanvas({
     for (const anchor of ANGLE_LABEL_ANCHORS) {
       const angle = jointAngles[anchor.key];
       if (angle === undefined || !Number.isFinite(angle)) continue;
+      const primaryLm = landmarks[anchor.landmark];
+      const altLm = anchor.altLandmark ? landmarks[anchor.altLandmark] : undefined;
       const lm =
-        landmarks[anchor.landmark] ||
-        (anchor.landmark.startsWith('right_')
-          ? landmarks[anchor.landmark.replace('right_', 'left_')]
-          : undefined);
+        primaryLm && altLm
+          ? altLm.visibility > primaryLm.visibility
+            ? altLm
+            : primaryLm
+          : primaryLm || altLm;
       if (!lm || lm.visibility < minVisibility) continue;
 
       const text = `${Math.round(angle)}°`;

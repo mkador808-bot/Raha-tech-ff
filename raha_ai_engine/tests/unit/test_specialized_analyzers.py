@@ -6,6 +6,7 @@ import math
 
 from raha_ai_engine.computer_vision.landmark_detector import build_pose_frame_result
 from raha_ai_engine.computer_vision.specialized_analyzers import (
+    ElbowExtensionAnalyzer,
     ShoulderAbductionAnalyzer,
     StandingMarchAnalyzer,
     WallPushupsAnalyzer,
@@ -180,6 +181,7 @@ def test_low_visibility_landmarks_do_not_trigger_confirmed_errors_and_registry_r
     assert registry.get("WALL_PUSHUPS").exercise_id == "wall_push_ups"
     assert registry.get("SHOULDER_ABDUCTION").exercise_id == "shoulder_abduction"
     assert registry.get("STANDING_MARCH").exercise_id == "standing_march"
+    assert registry.get("ELBOW_EXTENSION").exercise_id == "ELBOW_EXTENSION"
 
     analyzer = WallPushupsAnalyzer(visibility_threshold=0.65)
     low_vis_pose = _pose(
@@ -194,3 +196,87 @@ def test_low_visibility_landmarks_do_not_trigger_confirmed_errors_and_registry_r
     assert out.is_frame_valid is False
     assert out.has_technique_warning is False
     assert any(w.code == "UNRELIABLE_LANDMARKS" for w in out.warnings)
+
+
+def test_elbow_extension_valid_rep_arm_selection_cooldown_and_form_violations() -> None:
+    analyzer = ElbowExtensionAnalyzer(ema_alpha=1.0, min_cooldown_sec=0.4)
+
+    def arm_frame(
+        elbow_deg: float,
+        *,
+        arm: str = "left",
+        sh_elev_deg: float = 10.0,
+        torso_lean_dx: float = 0.0,
+        vis: float = 0.95,
+        ts: float = 0.0,
+    ):
+        # Hip at (0.5, 0.6), shoulder at (0.5 + torso_lean_dx, 0.3)
+        sx, sy = 0.5 + torso_lean_dx, 0.3
+        hx, hy = 0.5, 0.6
+        # Place elbow relative to shoulder->hip vector (downward) rotated by sh_elev_deg
+        e_rad = math.radians(sh_elev_deg)
+        ex = sx + 0.16 * math.sin(e_rad)
+        ey = sy + 0.16 * math.cos(e_rad)
+        # Vector elbow->shoulder is (-sin, -cos); rotate by elbow_deg to place wrist
+        # For angle(sh, el, wr) == elbow_deg:
+        base_angle = math.atan2(sy - ey, sx - ex)
+        w_angle = base_angle + math.radians(elbow_deg)
+        wx = ex + 0.16 * math.cos(w_angle)
+        wy = ey + 0.16 * math.sin(w_angle)
+        return _pose(
+            {
+                f"{arm}_shoulder": _pt(f"{arm}_shoulder", sx, sy, vis=vis),
+                f"{arm}_elbow": _pt(f"{arm}_elbow", ex, ey, vis=vis),
+                f"{arm}_wrist": _pt(f"{arm}_wrist", wx, wy, vis=vis),
+                f"{arm}_hip": _pt(f"{arm}_hip", hx, hy, vis=vis),
+            },
+            ts=ts,
+        )
+
+    # 1. Visibility <= 0.65 rejected cleanly without false technique warnings
+    low = analyzer.process_pose_frame(arm_frame(50.0, vis=0.65, ts=0.1))
+    assert low.is_frame_valid is False
+    assert low.has_technique_warning is False
+
+    # 2. Valid START (>155) -> MOVING -> PEAK (<65, 2 frames) -> RETURN -> COMPLETED (>155)
+    seq = [
+        (170.0, 0.5),
+        (115.0, 0.8),
+        (55.0, 1.1),
+        (52.0, 1.3),
+        (110.0, 1.6),
+        (168.0, 2.0),
+    ]
+    out = None
+    for deg, ts in seq:
+        out = analyzer.process_pose_frame(arm_frame(deg, arm="left", ts=ts))
+    assert out is not None
+    assert out.valid_repetitions == 1
+    assert out.invalid_repetitions == 0
+    assert out.phase == "COMPLETED"
+    assert analyzer._selected_arm == "left"
+
+    # 3. Incomplete repetition rejected (returns to >155 without reaching <65)
+    for deg, ts in [(120.0, 2.5), (90.0, 2.8), (165.0, 3.2)]:
+        inc = analyzer.process_pose_frame(arm_frame(deg, arm="left", ts=ts))
+    assert inc.valid_repetitions == 1
+    assert inc.invalid_repetitions == 1
+    assert any(w.code == "INCOMPLETE_ELBOW_EXTENSION" for w in inc.warnings)
+
+    # 4. Shoulder elevation violation blocks valid repetition increment
+    for deg, elev, ts in [
+        (170.0, 10.0, 3.6),
+        (110.0, 50.0, 4.0),
+        (50.0, 50.0, 4.3),
+        (48.0, 50.0, 4.6),
+        (110.0, 15.0, 4.9),
+        (168.0, 10.0, 5.3),
+    ]:
+        shrug_out = analyzer.process_pose_frame(arm_frame(deg, sh_elev_deg=elev, ts=ts))
+    assert shrug_out.valid_repetitions == 1  # NOT incremented!
+    assert shrug_out.invalid_repetitions == 2
+
+    # 5. Upper-body instability warning
+    lean_out = analyzer.process_pose_frame(arm_frame(165.0, torso_lean_dx=0.14, ts=6.0))
+    assert any(w.code == "UPPER_BODY_INSTABILITY" for w in lean_out.warnings)
+    assert "Keep your upper body steady." in lean_out.feedback_messages

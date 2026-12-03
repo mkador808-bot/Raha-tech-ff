@@ -217,3 +217,34 @@ test('assigned physiotherapist and patient can read saved sessions while unrelat
   assert.equal(mapped.trackingQuality, 'fair');
   assert.equal(normalizeQualityGrade('INVALID_GRADE'), 'unreliable');
 });
+
+test('ELBOW_EXTENSION prescription authorizes case-insensitively and persists canonical ELBOW_EXTENSION identifier', () => {
+  const elbowRx = {
+    ...PRESCRIPTION,
+    id: 'rx-elbow-1',
+    canonical_exercise_id: 'ELBOW_EXTENSION',
+    title_en: 'Elbow Extension',
+    title_ar: 'تمديد مفصل المرفق',
+    target_joint: 'elbow',
+  };
+  const authz = authorizePatientExerciseSession({
+    actor: { id: 'pat-1', role: 'patient' },
+    booking: BOOKING,
+    prescription: elbowRx,
+    requestedPrescriptionId: 'rx-elbow-1',
+    requestedExerciseId: 'elbow_extension',
+  });
+  assert.equal(authz.ok, true);
+  if (authz.ok) {
+    assert.equal(authz.resolvedExerciseId, 'ELBOW_EXTENSION');
+    const row = buildRehabilitationSessionInsert({
+      booking: BOOKING,
+      prescription: elbowRx,
+      resolvedExerciseId: authz.resolvedExerciseId,
+      body: { validRepetitions: 10, totalRepetitions: 10, averageRom: 112 },
+      aiEvaluation: { exercise_name: 'Elbow Extension', measured_rom_deg: 112 },
+    });
+    assert.equal(row.exercise_id, 'ELBOW_EXTENSION');
+    assert.equal(row.review_status, 'draft_pending_clinician_review');
+  }
+});

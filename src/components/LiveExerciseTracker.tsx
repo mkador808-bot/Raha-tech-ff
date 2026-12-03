@@ -8,6 +8,10 @@ import {
   resolveDefaultMobileCameraUrl,
 } from '@/lib/rehabilitation/mobile-camera';
 import { ExerciseAudioAlerts } from '@/lib/rehabilitation/audio-alerts';
+import {
+  CORE_AI_EXERCISE_GUIDES,
+  findCoreExerciseGuide,
+} from '@/lib/rehabilitation/exercise-guides';
 import SkeletonOverlayCanvas, { type OverlayLandmark } from '@/components/SkeletonOverlayCanvas';
 import {
   Activity,
@@ -124,6 +128,7 @@ type CameraSource = 'laptop' | 'mobile';
 
 export interface LiveExerciseTrackerProps {
   exercise: ExercisePrescription;
+  assignedExercises?: ExercisePrescription[];
   bookingId: string;
   initialCameraSource?: CameraSource;
   autoStart?: boolean;
@@ -139,6 +144,7 @@ const PHASE_STEPS = ['START', 'MOVING', 'PEAK', 'RETURN', 'COMPLETED'] as const;
 function formatAngleLabel(key: string, isAr: boolean): string {
   const labels: Record<string, [string, string]> = {
     elbow: ['زاوية المرفق', 'Elbow'],
+    shoulder_elevation: ['ارتفاع الكتف', 'Shoulder Elevation'],
     back_alignment: ['استقامة الظهر', 'Back Alignment'],
     left_shoulder: ['الكتف الأيسر', 'Left Shoulder'],
     right_shoulder: ['الكتف الأيمن', 'Right Shoulder'],
@@ -155,6 +161,9 @@ function formatAngleLabel(key: string, isAr: boolean): string {
 
 function formatTargetRange(range?: Record<string, number>): string | null {
   if (!range) return null;
+  if (range.peak_max !== undefined && range.start_min !== undefined && range.peak_min === undefined) {
+    return `< ${Math.round(range.peak_max)}° Peak / > ${Math.round(range.start_min)}° Start`;
+  }
   if (range.peak_min !== undefined && range.peak_max !== undefined) {
     return `${Math.round(range.peak_min)}–${Math.round(range.peak_max)}°`;
   }
@@ -165,7 +174,8 @@ function formatTargetRange(range?: Record<string, number>): string | null {
 }
 
 export default function LiveExerciseTracker({
-  exercise,
+  exercise: initialExercise,
+  assignedExercises,
   bookingId,
   initialCameraSource = 'mobile',
   autoStart = false,
@@ -174,6 +184,13 @@ export default function LiveExerciseTracker({
 }: LiveExerciseTrackerProps) {
   const { language } = useLanguage();
   const isAr = language === 'ar';
+
+  const [activeExercise, setActiveExercise] = useState<ExercisePrescription>(initialExercise);
+  const exercise = activeExercise;
+  const activeGuide = useMemo(
+    () => findCoreExerciseGuide(exercise.canonicalExerciseId),
+    [exercise.canonicalExerciseId]
+  );
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -258,6 +275,29 @@ export default function LiveExerciseTracker({
     cleanupMediaAndSocket();
     onClose?.();
   }, [cleanupMediaAndSocket, onClose]);
+
+  const handleSelectCoreExercise = useCallback(
+    (guideId: string) => {
+      const pool = assignedExercises && assignedExercises.length > 0 ? assignedExercises : [initialExercise];
+      const matched = pool.find(
+        (rx) => rx.canonicalExerciseId?.toLowerCase() === guideId.toLowerCase()
+      );
+      if (!matched) return;
+
+      // Safely reset all exercise state, stale warnings, counters, and active streams
+      finalizingRef.current = true;
+      cleanupMediaAndSocket();
+      prevValidRepsRef.current = 0;
+      activeExerciseIdRef.current = matched.canonicalExerciseId || guideId;
+      setActiveExercise(matched);
+      setLatestUpdate(null);
+      setFinalSummary(null);
+      setErrorMessage(null);
+      setFramesSent(0);
+      setStatus('idle');
+    },
+    [assignedExercises, cleanupMediaAndSocket, initialExercise]
+  );
 
   // Escape key closes modal cleanly
   useEffect(() => {
@@ -849,6 +889,55 @@ export default function LiveExerciseTracker({
           </div>
         )}
 
+        {/* 4-Exercise Selector Bar (1. Wall Push-Ups, 2. Shoulder Abduction, 3. Standing March, 4. Elbow Extension) */}
+        <div className="px-5 py-2.5 bg-slate-950/40 border-b border-white/10 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {CORE_AI_EXERCISE_GUIDES.map((guide) => {
+              const pool =
+                assignedExercises && assignedExercises.length > 0
+                  ? assignedExercises
+                  : [initialExercise];
+              const isAssigned = pool.some((rx) =>
+                guide.aliases.some(
+                  (a) => a.toLowerCase() === (rx.canonicalExerciseId || '').toLowerCase()
+                )
+              );
+              const isCurrent =
+                activeGuide?.id === guide.id;
+              return (
+                <button
+                  key={guide.id}
+                  type="button"
+                  disabled={!isAssigned || isBusy}
+                  onClick={() => handleSelectCoreExercise(guide.id)}
+                  title={
+                    isAssigned
+                      ? `${guide.number}. ${guide.nameEn} (${guide.cameraBadgeEn})`
+                      : isAr
+                        ? 'غير موصوف لهذه الجلسة'
+                        : 'Not assigned in this booking'
+                  }
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all ${
+                    isCurrent
+                      ? 'border-raha-gold-400 bg-raha-gold-500 text-slate-950 shadow-sm'
+                      : isAssigned
+                        ? 'border-white/15 bg-white/5 hover:bg-white/15 text-slate-200'
+                        : 'border-white/5 bg-white/[0.02] text-slate-500 opacity-60 cursor-not-allowed'
+                  }`}
+                >
+                  {guide.number}. {isAr ? guide.nameAr : guide.nameEn}
+                </button>
+              );
+            })}
+          </div>
+          {activeGuide && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-sky-500/15 border border-sky-400/30 text-[11px] font-bold text-sky-300">
+              <Camera className="w-3 h-3" />
+              {isAr ? activeGuide.cameraBadgeAr : activeGuide.cameraBadgeEn}
+            </span>
+          )}
+        </div>
+
         {/* MAIN SPLIT BODY: LEFT CAMERA + SKELETON | RIGHT ANALYTICS */}
         <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
           {/* LEFT PANEL */}
@@ -1016,6 +1105,39 @@ export default function LiveExerciseTracker({
                 <span>{isAr ? 'لا يتم تسجيل أو حفظ أي فيديو' : 'Zero video recorded or stored'}</span>
               </div>
             </div>
+
+            {/* Inline Reference Visual Guide (e.g. Elbow Extension image + setup instructions) */}
+            {activeGuide && (
+              <div className="p-3 rounded-2xl bg-white/5 border border-white/10 flex flex-col sm:flex-row items-center gap-3 text-xs">
+                {activeGuide.referenceImageUrl && (
+                  <div className="w-40 shrink-0 rounded-xl overflow-hidden border border-white/15 bg-white">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={activeGuide.referenceImageUrl}
+                      alt={isAr ? activeGuide.nameAr : activeGuide.nameEn}
+                      className="w-full h-auto object-contain"
+                    />
+                  </div>
+                )}
+                <div className="space-y-1 text-[11px] text-slate-300">
+                  <div className="font-bold text-white flex flex-wrap items-center gap-2">
+                    <span>
+                      {activeGuide.number}. {isAr ? activeGuide.nameAr : activeGuide.nameEn}
+                    </span>
+                    <span className="text-raha-gold-300 font-mono text-[10px]">
+                      {isAr ? activeGuide.targetSummaryAr : activeGuide.targetSummaryEn}
+                    </span>
+                  </div>
+                  <p className="text-slate-400">
+                    {isAr ? activeGuide.setupAr : activeGuide.setupEn}
+                  </p>
+                  <p>
+                    <strong className="text-slate-200">{isAr ? 'البداية:' : 'Start:'}</strong>{' '}
+                    {isAr ? activeGuide.stepsAr.start : activeGuide.stepsEn.start}
+                  </p>
+                </div>
+              </div>
+            )}
 
             {/* Error Alert */}
             {errorMessage && (

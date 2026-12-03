@@ -207,7 +207,11 @@ export function authorizePatientExerciseSession(params: {
   const requestedExId = String(params.requestedExerciseId ?? '').trim();
   const prescribedExId = String(prescription.canonical_exercise_id ?? '').trim();
 
-  if (prescribedExId && requestedExId && requestedExId !== prescribedExId) {
+  if (
+    prescribedExId &&
+    requestedExId &&
+    requestedExId.toLowerCase() !== prescribedExId.toLowerCase()
+  ) {
     return {
       ok: false,
       status: 403,
@@ -216,7 +220,9 @@ export function authorizePatientExerciseSession(params: {
     };
   }
 
-  const resolvedExerciseId = prescribedExId || requestedExId;
+  const rawResolved = prescribedExId || requestedExId;
+  const resolvedExerciseId =
+    rawResolved.toLowerCase() === 'elbow_extension' ? 'ELBOW_EXTENSION' : rawResolved;
   if (!resolvedExerciseId) {
     return {
       ok: false,

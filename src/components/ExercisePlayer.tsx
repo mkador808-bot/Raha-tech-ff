@@ -5,6 +5,7 @@ import Image from 'next/image';
 import { ExercisePrescription } from '@/lib/types';
 import { useLanguage } from '@/context/LanguageContext';
 import LiveExerciseTracker from '@/components/LiveExerciseTracker';
+import { findCoreExerciseGuide } from '@/lib/rehabilitation/exercise-guides';
 import {
   ChevronRight,
   ChevronLeft,
@@ -16,6 +17,7 @@ import {
 
 interface ExercisePlayerProps {
   exercise: ExercisePrescription;
+  assignedExercises?: ExercisePrescription[];
   bookingId?: string;
   userRole?: 'patient' | 'doctor' | 'admin' | null;
   onSessionSaved?: (payload: { session: unknown; romPoint: unknown }) => void;
@@ -24,6 +26,7 @@ interface ExercisePlayerProps {
 
 export default function ExercisePlayer({
   exercise,
+  assignedExercises,
   bookingId,
   userRole,
   onSessionSaved,
@@ -36,6 +39,7 @@ export default function ExercisePlayer({
   const [activeTrackerSource, setActiveTrackerSource] = useState<'mobile' | 'laptop' | null>(null);
   const [painGuardActive, setPainGuardActive] = useState(false);
 
+  const coreGuide = findCoreExerciseGuide(exercise.canonicalExerciseId);
   const hasImages = Array.isArray(exercise.imageUrls) && exercise.imageUrls.length > 0;
   const resolvedBookingId = bookingId || exercise.bookingId;
   const canStartAiTracking =
@@ -154,12 +158,60 @@ export default function ExercisePlayer({
         </div>
       )}
 
+      {/* Visual Reference Guide (e.g. Elbow Extension uploaded reference image) */}
+      {coreGuide && (
+        <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-bold text-slate-800 dark:text-slate-100">
+              {isAr ? 'الدليل البصري للتمرين:' : 'Exercise Visual Guide:'}{' '}
+              {coreGuide.number}. {isAr ? coreGuide.nameAr : coreGuide.nameEn}
+            </span>
+            <span className="px-2.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/60 text-raha-gold-800 dark:text-amber-300 font-bold text-[11px]">
+              {isAr ? coreGuide.cameraBadgeAr : coreGuide.cameraBadgeEn}
+            </span>
+          </div>
+
+          {coreGuide.referenceImageUrl && (
+            <div className="relative w-full max-w-md mx-auto rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={coreGuide.referenceImageUrl}
+                alt={isAr ? coreGuide.nameAr : coreGuide.nameEn}
+                className="w-full h-auto object-contain"
+              />
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+            <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <strong className="text-slate-900 dark:text-white block mb-0.5">
+                {isAr ? '1. البداية' : '1. Start'}
+              </strong>
+              {isAr ? coreGuide.stepsAr.start : coreGuide.stepsEn.start}
+            </div>
+            <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <strong className="text-slate-900 dark:text-white block mb-0.5">
+                {isAr ? '2. الحركة' : '2. Movement'}
+              </strong>
+              {isAr ? coreGuide.stepsAr.movement : coreGuide.stepsEn.movement}
+            </div>
+            <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <strong className="text-slate-900 dark:text-white block mb-0.5">
+                {isAr ? '3. النهاية' : '3. Finish'}
+              </strong>
+              {isAr ? coreGuide.stepsAr.finish : coreGuide.stepsEn.finish}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Real-Time AI Exercise Tracking Section */}
       <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-3">
         {activeTrackerSource && canStartAiTracking ? (
           <LiveExerciseTracker
             key={activeTrackerSource}
             exercise={exercise}
+            assignedExercises={assignedExercises}
             bookingId={resolvedBookingId}
             initialCameraSource={activeTrackerSource}
             autoStart={true}

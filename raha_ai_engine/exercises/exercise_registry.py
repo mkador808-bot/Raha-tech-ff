@@ -81,9 +81,13 @@ class ExerciseRegistry:
             "wall_pushups": "wall_push_ups",
             "wall_push_ups": "wall_push_ups",
             "shoulder_abduction": "shoulder_abduction",
+            "elbow_extension": "elbow_extension",
         }
         if lower in alias_map and alias_map[lower] in self._configs:
-            return self._configs[alias_map[lower]].model_copy(deep=True)
+            cfg = self._configs[alias_map[lower]].model_copy(deep=True)
+            if raw_id == "ELBOW_EXTENSION":
+                cfg.exercise_id = "ELBOW_EXTENSION"
+            return cfg
 
         if lower == "standing_march":
             return _build_standing_march_config()
