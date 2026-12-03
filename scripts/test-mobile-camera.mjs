@@ -17,8 +17,8 @@ import {
 } from '../src/lib/rehabilitation/mobile-camera-http.ts';
 
 test('resolveDefaultMobileCameraUrl uses local demo default when env is unset and honors env override when set', () => {
-  assert.equal(DEFAULT_MOBILE_CAMERA_BASE_URL, 'http://192.168.1.7:8080');
-  assert.equal(DEFAULT_MOBILE_CAMERA_STREAM_URL, 'http://192.168.1.7:8080/video');
+  assert.equal(DEFAULT_MOBILE_CAMERA_BASE_URL, 'http://192.168.137.168:8080');
+  assert.equal(DEFAULT_MOBILE_CAMERA_STREAM_URL, 'http://192.168.137.168:8080/video');
   assert.equal(resolveDefaultMobileCameraUrl(''), DEFAULT_MOBILE_CAMERA_STREAM_URL);
   assert.equal(resolveDefaultMobileCameraUrl(null), DEFAULT_MOBILE_CAMERA_STREAM_URL);
   assert.equal(resolveDefaultMobileCameraUrl('http://10.0.0.12:8080'), 'http://10.0.0.12:8080/video');
@@ -29,9 +29,9 @@ test('resolveDefaultMobileCameraUrl uses local demo default when env is unset an
 });
 
 test('validateMobileCameraUrl accepts http/https and rejects unsafe or malformed URLs', () => {
-  const ok = validateMobileCameraUrl('http://192.168.1.7:8080');
+  const ok = validateMobileCameraUrl('http://192.168.137.168:8080');
   assert.equal(ok.valid, true);
-  assert.equal(ok.normalizedUrl, 'http://192.168.1.7:8080/video');
+  assert.equal(ok.normalizedUrl, 'http://192.168.137.168:8080/video');
 
   assert.equal(validateMobileCameraUrl('').valid, false);
   assert.equal(validateMobileCameraUrl('not-a-url').valid, false);
@@ -41,10 +41,10 @@ test('validateMobileCameraUrl accepts http/https and rejects unsafe or malformed
 
 test('deriveShotJpegUrl and extractFirstJpegFrame handle Android IP Webcam and MJPEG streams', () => {
   assert.equal(
-    deriveShotJpegUrl(normalizeMobileCameraStreamUrl('http://192.168.1.7:8080')),
-    'http://192.168.1.7:8080/shot.jpg'
+    deriveShotJpegUrl(normalizeMobileCameraStreamUrl('http://192.168.137.168:8080')),
+    'http://192.168.137.168:8080/shot.jpg'
   );
-  assert.equal(deriveShotJpegUrl('http://192.168.1.7:8080/custom-feed'), null);
+  assert.equal(deriveShotJpegUrl('http://192.168.137.168:8080/custom-feed'), null);
 
   const mjpeg = Buffer.concat([
     Buffer.from('--frame\r\nContent-Type: image/jpeg\r\n\r\n'),
@@ -58,7 +58,7 @@ test('deriveShotJpegUrl and extractFirstJpegFrame handle Android IP Webcam and M
 });
 
 test('isPrivateLanHost identifies LAN/localhost hosts vs public domains', () => {
-  assert.equal(isPrivateLanHost('192.168.1.7'), true);
+  assert.equal(isPrivateLanHost('192.168.137.168'), true);
   assert.equal(isPrivateLanHost('10.0.0.5'), true);
   assert.equal(isPrivateLanHost('172.20.10.2'), true);
   assert.equal(isPrivateLanHost('127.0.0.1'), true);

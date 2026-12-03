@@ -6,7 +6,7 @@
  * NOTE: This is a local demo default, not a permanent IP across different Wi-Fi networks.
  */
 
-export const DEFAULT_MOBILE_CAMERA_BASE_URL = 'http://192.168.1.7:8080';
+export const DEFAULT_MOBILE_CAMERA_BASE_URL = 'http://192.168.137.168:8080';
 export const DEFAULT_MOBILE_CAMERA_STREAM_URL = `${DEFAULT_MOBILE_CAMERA_BASE_URL}/video`;
 
 const JPEG_SOI = Buffer.from([0xff, 0xd8]);
@@ -15,7 +15,7 @@ const JPEG_EOI = Buffer.from([0xff, 0xd9]);
 /**
  * Resolves the default Mobile Camera MJPEG stream URL.
  * Uses `NEXT_PUBLIC_DEFAULT_MOBILE_CAMERA_URL` if configured; otherwise falls back
- * to the local demo default (`http://192.168.1.7:8080/video`).
+ * to the local demo default (`http://192.168.137.168:8080/video`).
  */
 export function resolveDefaultMobileCameraUrl(envOverride?: string | null): string {
   const raw = String(
@@ -32,8 +32,8 @@ export function resolveDefaultMobileCameraUrl(envOverride?: string | null): stri
 }
 
 /**
- * Normalizes a user-supplied base or stream URL (e.g., `http://192.168.1.7:8080`
- * becomes `http://192.168.1.7:8080/video`, while an explicit path like `/video`
+ * Normalizes a user-supplied base or stream URL (e.g., `http://192.168.137.168:8080`
+ * becomes `http://192.168.137.168:8080/video`, while an explicit path like `/video`
  * or `/mjpeg` is preserved).
  */
 export function normalizeMobileCameraStreamUrl(input: string): string {
