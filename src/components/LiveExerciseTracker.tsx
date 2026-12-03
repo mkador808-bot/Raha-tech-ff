@@ -333,14 +333,21 @@ export default function LiveExerciseTracker({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url: normalized }),
         });
-        const testJson = await testRes.json();
+        const testJson = (await testRes.json().catch(() => null)) as {
+          success?: boolean;
+          streamUrl?: string;
+          error?: string;
+          errorCode?: string;
+        } | null;
         if (!testRes.ok || !testJson?.success || !testJson?.streamUrl) {
           setStatus('error');
+          const apiMsg = testJson?.error?.trim();
           setErrorMessage(
-            testJson?.error ||
-              (isAr
-                ? `تعذر الاتصال بكاميرا الهاتف على الرابط ${normalized}. تأكد من تشغيل تطبيق IP Webcam على نفس شبكة الواي فاي أو افتح الإعدادات لتعديل العنوان.`
-                : `Could not reach Mobile Camera at ${normalized}. Make sure IP Webcam is running on the same Wi-Fi network, or open Settings to update the URL.`)
+            apiMsg
+              ? apiMsg
+              : isAr
+                ? `فشل اختبار اتصال كاميرا الهاتف (HTTP ${testRes.status}) على الرابط ${normalized}.`
+                : `Mobile Camera test failed (HTTP ${testRes.status}) for ${normalized}.`
           );
           return;
         }

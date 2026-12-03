@@ -1,42 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireServerRole } from '@/lib/supabase/auth-server';
+import { validateMobileCameraUrl } from '@/lib/rehabilitation/mobile-camera';
 import {
-  deriveShotJpegUrl,
-  validateMobileCameraUrl,
-} from '@/lib/rehabilitation/mobile-camera';
-
-const PROBE_TIMEOUT_MS = 3500;
-
-async function probeEndpoint(targetUrl: string): Promise<boolean> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
-  try {
-    const res = await fetch(targetUrl, {
-      method: 'GET',
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    if (!res.ok) return false;
-    // Read just the first chunk to confirm the stream is actively serving data, then abort.
-    const reader = res.body?.getReader();
-    if (reader) {
-      await reader.read();
-      await reader.cancel().catch(() => {});
-    }
-    return true;
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-    controller.abort();
-  }
-}
+  isPrivateLanHost,
+  probeMobileCameraStream,
+} from '@/lib/rehabilitation/mobile-camera-http';
 
 /**
  * POST /api/cv/mobile-camera/test
  *
  * Tests reachability of a local-demo Mobile Camera (IP Webcam) stream URL before
- * starting a CV session. Requires an authenticated patient session.
+ * starting a CV session. Uses lenient node:http MJPEG probing and returns exact
+ * diagnostic errors rather than hiding failures behind generic messages.
  */
 export async function POST(request: NextRequest) {
   try {
@@ -47,23 +22,42 @@ export async function POST(request: NextRequest) {
     const validation = validateMobileCameraUrl(String(body.url ?? ''));
     if (!validation.valid || !validation.normalizedUrl) {
       return NextResponse.json(
-        { success: false, error: validation.error || 'Invalid mobile camera URL.' },
+        {
+          success: false,
+          errorCode: 'INVALID_URL',
+          error: validation.error || 'Invalid mobile camera URL.',
+        },
         { status: 400 }
       );
     }
 
     const streamUrl = validation.normalizedUrl;
-    const shotUrl = deriveShotJpegUrl(streamUrl);
+    const parsed = new URL(streamUrl);
 
-    const reachable =
-      (shotUrl ? await probeEndpoint(shotUrl) : false) || (await probeEndpoint(streamUrl));
-
-    if (!reachable) {
+    // Explicitly detect Vercel cloud trying to reach a private LAN IP
+    if (process.env.VERCEL === '1' && isPrivateLanHost(parsed.hostname)) {
       return NextResponse.json(
         {
           success: false,
           streamUrl,
-          error: `Unable to connect to Mobile Camera at ${streamUrl}. Confirm IP Webcam is started on your phone, both devices are on the same Wi-Fi network, and the IP address has not changed.`,
+          errorCode: 'CLOUD_CANNOT_REACH_LAN',
+          error: `This site is running on Vercel cloud, which cannot reach your local Wi-Fi camera (${parsed.host}). Open Raha-Tech locally at http://localhost:3000 with the local Python CV service running on 127.0.0.1:8001.`,
+        },
+        { status: 400 }
+      );
+    }
+
+    const probe = await probeMobileCameraStream(streamUrl);
+    if (!probe.ok) {
+      const codeSuffix = probe.errorCode ? ` [${probe.errorCode}]` : '';
+      const detailText = probe.detail ? ` (${probe.detail})` : '';
+      return NextResponse.json(
+        {
+          success: false,
+          streamUrl,
+          errorCode: probe.errorCode || 'CAMERA_UNREACHABLE',
+          detail: probe.detail || null,
+          error: `Unable to connect to Mobile Camera at ${streamUrl}${codeSuffix}${detailText}. Confirm IP Webcam is started on your phone on the same Wi-Fi network.`,
         },
         { status: 502 }
       );
@@ -72,9 +66,14 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({
       success: true,
       streamUrl,
+      testedUrl: probe.testedUrl,
+      contentType: probe.contentType || null,
     });
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : 'Mobile camera connection test failed.';
-    return NextResponse.json({ success: false, error: message }, { status: 500 });
+    return NextResponse.json(
+      { success: false, errorCode: 'INTERNAL_ERROR', error: message },
+      { status: 500 }
+    );
   }
 }
