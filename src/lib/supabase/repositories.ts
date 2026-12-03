@@ -81,7 +81,7 @@ export function mapBookingRow(
     doctorId: String(row.doctor_id),
     doctorName: names?.doctorName ?? String(row.doctor_name ?? 'Physiotherapist'),
     appointmentType: row.appointment_type === 'physical' ? 'physical' : 'online',
-    date: String(row.scheduled_date ?? ''),
+    date: String(row.appointment_date ?? row.scheduled_date ?? ''),
     timeSlot: String(row.time_slot ?? ''),
     price: Number(row.price ?? 0),
     status: (row.status as BookingStatus) ?? 'pending',

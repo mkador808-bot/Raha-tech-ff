@@ -25,6 +25,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import confetti from 'canvas-confetti';
+import DoctorAvailabilityManager from '@/components/DoctorAvailabilityManager';
 
 export default function DoctorDashboard() {
   const { t, language, direction } = useLanguage();
@@ -322,6 +323,9 @@ export default function DoctorDashboard() {
             </div>
           )}
         </div>
+
+        {/* Manage Doctor Availability & Schedule */}
+        <DoctorAvailabilityManager />
       </div>
     </div>
   );

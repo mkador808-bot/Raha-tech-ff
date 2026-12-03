@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Doctor, AppointmentType } from '@/lib/types';
+import type { AvailableDaySlots } from '@/lib/scheduling/slots';
 import { useLanguage } from '@/context/LanguageContext';
 import { useAuth } from '@/context/AuthContext';
 import {
@@ -39,14 +40,61 @@ export default function BookingModal({
   const { user } = useAuth();
 
   const [appointmentType, setAppointmentType] = useState<AppointmentType>('physical');
-  const [date, setDate] = useState('2026-12-04');
-  const [timeSlot, setTimeSlot] = useState('06:00 PM');
+  const [date, setDate] = useState('');
+  const [timeSlot, setTimeSlot] = useState('');
+  const [availabilityLoading, setAvailabilityLoading] = useState(false);
+  const [availableByType, setAvailableByType] = useState<{
+    physical: AvailableDaySlots[];
+    online: AvailableDaySlots[];
+  }>({ physical: [], online: [] });
   const [complaint, setComplaint] = useState('');
   const [patientName, setPatientName] = useState(user?.name || '');
   const [patientPhone, setPatientPhone] = useState(user?.phone || '');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [confirmedBooking, setConfirmedBooking] = useState<any | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || !doctor) return;
+    let active = true;
+    setAvailabilityLoading(true);
+    setErrorMsg('');
+    fetch(`/api/doctors/${doctor.id}/availability?days=14`, { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((data) => {
+        if (!active) return;
+        if (data.success) {
+          setAvailableByType({
+            physical: data.physical ?? [],
+            online: data.online ?? [],
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setAvailabilityLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, doctor]);
+
+  const activeDays =
+    appointmentType === 'online' ? availableByType.online : availableByType.physical;
+  const selectedDayObj = activeDays.find((d) => d.date === date) ?? activeDays[0] ?? null;
+  const activeSlots = selectedDayObj?.slots ?? [];
+
+  useEffect(() => {
+    if (selectedDayObj) {
+      if (date !== selectedDayObj.date) setDate(selectedDayObj.date);
+      if (!selectedDayObj.slots.includes(timeSlot)) {
+        setTimeSlot(selectedDayObj.slots[0] ?? '');
+      }
+    } else {
+      setDate('');
+      setTimeSlot('');
+    }
+  }, [appointmentType, selectedDayObj, date, timeSlot]);
 
   if (!isOpen || !doctor) return null;
 
@@ -216,37 +264,57 @@ export default function BookingModal({
                 </div>
               </div>
 
-              {/* Date & Time Slot */}
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    {language === 'ar' ? 'التاريخ المفضل' : 'Preferred Date'}
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={date}
-                    onChange={(e) => setDate(e.target.value)}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-raha-gold-500"
-                  />
+              {/* Date & Time Slot (Generated from Doctor's Active Schedule) */}
+              {availabilityLoading ? (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800 text-xs text-slate-500 text-center">
+                  {language === 'ar'
+                    ? 'جاري تحميل المواعيد المتاحة للطبيب...'
+                    : 'Loading doctor’s active schedule...'}
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    {language === 'ar' ? 'الميعاد المفضل' : 'Time Slot'}
-                  </label>
-                  <select
-                    value={timeSlot}
-                    onChange={(e) => setTimeSlot(e.target.value)}
-                    className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-raha-gold-500"
-                  >
-                    <option value="04:00 PM">04:00 PM</option>
-                    <option value="05:00 PM">05:00 PM</option>
-                    <option value="06:00 PM">06:00 PM</option>
-                    <option value="07:00 PM">07:00 PM</option>
-                    <option value="08:00 PM">08:00 PM</option>
-                  </select>
+              ) : activeDays.length === 0 ? (
+                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+                  {language === 'ar'
+                    ? 'لم يقم الطبيب بتفعيل مواعيد متاحة لهذا النوع من الكشف حالياً.'
+                    : 'This doctor has no active available slots for this appointment type right now.'}
                 </div>
-              </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      {language === 'ar' ? 'التاريخ المتاح' : 'Available Date'}
+                    </label>
+                    <select
+                      required
+                      value={date}
+                      onChange={(e) => setDate(e.target.value)}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-raha-gold-500"
+                    >
+                      {activeDays.map((d) => (
+                        <option key={d.date} value={d.date}>
+                          {d.date}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      {language === 'ar' ? 'الميعاد المتاح' : 'Available Time Slot'}
+                    </label>
+                    <select
+                      required
+                      value={timeSlot}
+                      onChange={(e) => setTimeSlot(e.target.value)}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-raha-gold-500"
+                    >
+                      {activeSlots.map((slot) => (
+                        <option key={slot} value={slot}>
+                          {slot}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              )}
 
               {/* Chief Complaint */}
               <div>
@@ -284,7 +352,7 @@ export default function BookingModal({
 
                 <button
                   type="submit"
-                  disabled={isSubmitting}
+                  disabled={isSubmitting || availabilityLoading || !date || !timeSlot}
                   className="flex items-center gap-2 px-6 py-3 rounded-xl font-bold bg-raha-gold-500 hover:bg-raha-gold-600 text-slate-950 shadow-md transition-all active:scale-95 disabled:opacity-50 text-xs sm:text-sm"
                 >
                   {isSubmitting ? (
