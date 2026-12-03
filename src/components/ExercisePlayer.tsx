@@ -6,10 +6,11 @@ import { ExercisePrescription } from '@/lib/types';
 import { useLanguage } from '@/context/LanguageContext';
 import LiveExerciseTracker from '@/components/LiveExerciseTracker';
 import {
-  Camera,
   ChevronRight,
   ChevronLeft,
+  Laptop,
   ShieldAlert,
+  Smartphone,
   AlertCircle,
 } from 'lucide-react';
 
@@ -32,7 +33,7 @@ export default function ExercisePlayer({
   const isAr = language === 'ar';
 
   const [currentStepIndex, setCurrentStepIndex] = useState(0);
-  const [showLiveTracker, setShowLiveTracker] = useState(false);
+  const [activeTrackerSource, setActiveTrackerSource] = useState<'mobile' | 'laptop' | null>(null);
   const [painGuardActive, setPainGuardActive] = useState(false);
 
   const hasImages = Array.isArray(exercise.imageUrls) && exercise.imageUrls.length > 0;
@@ -42,7 +43,7 @@ export default function ExercisePlayer({
 
   const handleTriggerPainGuard = () => {
     setPainGuardActive(true);
-    setShowLiveTracker(false);
+    setActiveTrackerSource(null);
     if (onPainGuardTriggered) {
       onPainGuardTriggered();
     }
@@ -155,25 +156,40 @@ export default function ExercisePlayer({
 
       {/* Real-Time AI Exercise Tracking Section */}
       <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-3">
-        {showLiveTracker && canStartAiTracking ? (
+        {activeTrackerSource && canStartAiTracking ? (
           <LiveExerciseTracker
+            key={activeTrackerSource}
             exercise={exercise}
             bookingId={resolvedBookingId}
+            initialCameraSource={activeTrackerSource}
+            autoStart={true}
             onSessionSaved={onSessionSaved}
-            onClose={() => setShowLiveTracker(false)}
+            onClose={() => setActiveTrackerSource(null)}
           />
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-3">
             {canStartAiTracking ? (
-              <button
-                type="button"
-                disabled={painGuardActive}
-                onClick={() => setShowLiveTracker(true)}
-                className="flex items-center justify-center gap-2 py-3 px-5 rounded-xl text-xs font-bold bg-gradient-to-r from-raha-gold-600 to-raha-gold-500 hover:from-raha-gold-700 hover:to-raha-gold-600 text-white shadow-sm hover:shadow disabled:opacity-40 transition-all"
-              >
-                <Camera className="w-4 h-4" />
-                <span>{isAr ? 'بدء التتبع الذكي للتمرين' : 'Start AI Exercise Tracking'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={painGuardActive}
+                  onClick={() => setActiveTrackerSource('mobile')}
+                  className="flex items-center justify-center gap-2 py-3 px-5 rounded-xl text-xs font-bold bg-gradient-to-r from-raha-gold-600 to-raha-gold-500 hover:from-raha-gold-700 hover:to-raha-gold-600 text-white shadow-md hover:shadow-lg disabled:opacity-40 transition-all"
+                >
+                  <Smartphone className="w-4 h-4" />
+                  <span>{isAr ? 'بدء كاميرا الهاتف AI' : 'Start Mobile Camera AI'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={painGuardActive}
+                  onClick={() => setActiveTrackerSource('laptop')}
+                  className="flex items-center justify-center gap-2 py-3 px-4 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white border border-slate-700 disabled:opacity-40 transition-colors"
+                >
+                  <Laptop className="w-4 h-4 text-raha-gold-400" />
+                  <span>{isAr ? 'كاميرا الجهاز' : 'Laptop Camera'}</span>
+                </button>
+              </div>
             ) : userRole === 'patient' && !exercise.canonicalExerciseId ? (
               <div className="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 px-3 py-2 rounded-xl">
                 <AlertCircle className="w-4 h-4 shrink-0" />

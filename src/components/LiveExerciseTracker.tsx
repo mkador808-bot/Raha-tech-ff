@@ -15,8 +15,8 @@ import {
   CheckCircle2,
   Laptop,
   Loader2,
-  Pencil,
   Play,
+  Settings,
   ShieldCheck,
   Smartphone,
   Square,
@@ -100,6 +100,8 @@ type CameraSource = 'laptop' | 'mobile';
 export interface LiveExerciseTrackerProps {
   exercise: ExercisePrescription;
   bookingId: string;
+  initialCameraSource?: CameraSource;
+  autoStart?: boolean;
   onSessionSaved?: (payload: { session: unknown; romPoint: unknown }) => void;
   onClose?: () => void;
 }
@@ -111,6 +113,8 @@ const MAX_WS_BUFFERED_BYTES = 256 * 1024;
 export default function LiveExerciseTracker({
   exercise,
   bookingId,
+  initialCameraSource = 'mobile',
+  autoStart = false,
   onSessionSaved,
   onClose,
 }: LiveExerciseTrackerProps) {
@@ -126,12 +130,13 @@ export default function LiveExerciseTracker({
   const finalizingRef = useRef<boolean>(false);
   const mobileFetchInFlightRef = useRef<boolean>(false);
   const activeMobileUrlRef = useRef<string>('');
+  const autoStartedRef = useRef<boolean>(false);
 
-  const [cameraSource, setCameraSource] = useState<CameraSource>('laptop');
+  const [cameraSource, setCameraSource] = useState<CameraSource>(initialCameraSource);
   const [mobileCameraUrl, setMobileCameraUrl] = useState<string>(() =>
     resolveDefaultMobileCameraUrl()
   );
-  const [editingMobileUrl, setEditingMobileUrl] = useState<boolean>(false);
+  const [showSettings, setShowSettings] = useState<boolean>(false);
   const [verifiedMobileStreamUrl, setVerifiedMobileStreamUrl] = useState<string | null>(null);
 
   const [side, setSide] = useState<'right' | 'left'>('right');
@@ -302,7 +307,11 @@ export default function LiveExerciseTracker({
     }, FRAME_INTERVAL_MS);
   }, []);
 
-  const handleStartTracking = async () => {
+  const handleStartTracking = async (overrideSource?: CameraSource) => {
+    const selectedSource: CameraSource = overrideSource ?? cameraSource;
+    setCameraSource(selectedSource);
+    setShowSettings(false);
+
     cleanupMediaAndSocket();
     finalizingRef.current = false;
     setErrorMessage(null);
@@ -312,9 +321,11 @@ export default function LiveExerciseTracker({
 
     // 0. If Mobile Camera (IP Webcam) is selected, test the stream URL BEFORE starting the CV session
     let verifiedMobileUrl: string | null = null;
-    if (cameraSource === 'mobile') {
+    if (selectedSource === 'mobile') {
       setStatus('testing_mobile_camera');
-      const normalized = normalizeMobileCameraStreamUrl(mobileCameraUrl);
+      const normalized = normalizeMobileCameraStreamUrl(
+        mobileCameraUrl.trim() || resolveDefaultMobileCameraUrl()
+      );
       setMobileCameraUrl(normalized);
       try {
         const testRes = await fetch('/api/cv/mobile-camera/test', {
@@ -328,8 +339,8 @@ export default function LiveExerciseTracker({
           setErrorMessage(
             testJson?.error ||
               (isAr
-                ? `تعذر الاتصال بكاميرا الهاتف على الرابط ${normalized}. تأكد من تشغيل تطبيق IP Webcam على نفس شبكة الواي فاي أو عدّل عنوان IP.`
-                : `Could not reach Mobile Camera at ${normalized}. Make sure IP Webcam is running on the same Wi-Fi network or edit the URL.`)
+                ? `تعذر الاتصال بكاميرا الهاتف على الرابط ${normalized}. تأكد من تشغيل تطبيق IP Webcam على نفس شبكة الواي فاي أو افتح الإعدادات لتعديل العنوان.`
+                : `Could not reach Mobile Camera at ${normalized}. Make sure IP Webcam is running on the same Wi-Fi network, or open Settings to update the URL.`)
           );
           return;
         }
@@ -339,8 +350,8 @@ export default function LiveExerciseTracker({
         setStatus('error');
         setErrorMessage(
           isAr
-            ? 'تعذر فحص اتصال كاميرا الهاتف. تحقق من الاتصال بالخادم المحلي.'
-            : 'Failed to test Mobile Camera connection. Check your local server connection.'
+            ? 'تعذر فحص اتصال كاميرا الهاتف. تحقق من تشغيل الخادم المحلي وتطبيق IP Webcam.'
+            : 'Failed to test Mobile Camera connection. Check that the local server and IP Webcam are running.'
         );
         return;
       }
@@ -394,7 +405,7 @@ export default function LiveExerciseTracker({
     }
 
     // 2. For Laptop Camera only, request browser camera permission (independent of Mobile Camera)
-    if (cameraSource === 'laptop') {
+    if (selectedSource === 'laptop') {
       setStatus('requesting_camera');
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
         setStatus('error');
@@ -458,7 +469,7 @@ export default function LiveExerciseTracker({
         const msg = JSON.parse(String(event.data));
         if (msg.type === 'session_started') {
           setStatus('tracking');
-          if (cameraSource === 'mobile' && verifiedMobileUrl) {
+          if (selectedSource === 'mobile' && verifiedMobileUrl) {
             startMobileFrameCaptureLoop(ws, verifiedMobileUrl);
           } else {
             startFrameCaptureLoop(ws);
@@ -518,6 +529,15 @@ export default function LiveExerciseTracker({
     };
   };
 
+  // One-click auto-start when launched directly from the exercise card
+  useEffect(() => {
+    if (autoStart && !autoStartedRef.current) {
+      autoStartedRef.current = true;
+      void handleStartTracking(initialCameraSource);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoStart, initialCameraSource]);
+
   const handleStopWithoutSaving = () => {
     finalizingRef.current = true;
     cleanupMediaAndSocket();
@@ -561,7 +581,7 @@ export default function LiveExerciseTracker({
 
   return (
     <div className="rounded-2xl border-2 border-raha-gold-400/70 bg-slate-50 dark:bg-slate-950/70 p-4 sm:p-5 space-y-4">
-      {/* Header + Privacy Notice */}
+      {/* Header + Settings & Close */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Camera className="w-5 h-5 text-raha-gold-500" />
@@ -569,15 +589,27 @@ export default function LiveExerciseTracker({
             {isAr ? 'التتبع الحركي المباشر بالذكاء الاصطناعي' : 'Live AI Exercise Tracking'}
           </h3>
         </div>
-        {onClose && !isTracking && !isBusy && (
-          <button
-            type="button"
-            onClick={onClose}
-            className="text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-white"
-          >
-            {isAr ? 'إغلاق' : 'Close'}
-          </button>
-        )}
+        <div className="flex items-center gap-2">
+          {!isTracking && !isBusy && (
+            <button
+              type="button"
+              onClick={() => setShowSettings((v) => !v)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors"
+            >
+              <Settings className="w-3.5 h-3.5" />
+              <span>{isAr ? 'إعدادات' : 'Settings'}</span>
+            </button>
+          )}
+          {onClose && !isTracking && !isBusy && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-white px-1"
+            >
+              {isAr ? 'إغلاق' : 'Close'}
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="flex items-start gap-2 p-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-[11px] text-blue-900 dark:text-blue-200">
@@ -589,92 +621,32 @@ export default function LiveExerciseTracker({
         </span>
       </div>
 
-      {/* Camera Source & Side Selector before starting */}
-      {status === 'idle' || status === 'error' || status === 'saved' ? (
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="font-semibold text-slate-600 dark:text-slate-300">
-              {isAr ? 'مصدر الكاميرا:' : 'Camera Source:'}
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                setCameraSource('laptop');
-                setErrorMessage(null);
-              }}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-bold border transition-colors ${
-                cameraSource === 'laptop'
-                  ? 'border-raha-gold-500 bg-raha-gold-500 text-slate-950'
-                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300'
-              }`}
-            >
-              <Laptop className="w-3.5 h-3.5" />
-              <span>{isAr ? 'كاميرا الجهاز' : 'Laptop Camera'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setCameraSource('mobile');
-                if (!mobileCameraUrl.trim()) {
-                  setMobileCameraUrl(resolveDefaultMobileCameraUrl());
-                }
-                setErrorMessage(null);
-              }}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-bold border transition-colors ${
-                cameraSource === 'mobile'
-                  ? 'border-raha-gold-500 bg-raha-gold-500 text-slate-950'
-                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300'
-              }`}
-            >
-              <Smartphone className="w-3.5 h-3.5" />
-              <span>{isAr ? 'كاميرا الهاتف (IP Webcam)' : 'Mobile Camera (IP Webcam)'}</span>
-            </button>
+      {/* Optional Advanced Settings (Hidden by Default) */}
+      {showSettings && !isTracking && !isBusy && (
+        <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
+          <div className="space-y-1.5">
+            <label className="block font-semibold text-slate-700 dark:text-slate-200">
+              {isAr ? 'رابط بث كاميرا الهاتف (IP Webcam):' : 'Mobile Camera (IP Webcam) Stream URL:'}
+            </label>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                type="url"
+                value={mobileCameraUrl}
+                onChange={(e) => setMobileCameraUrl(e.target.value)}
+                placeholder={resolveDefaultMobileCameraUrl()}
+                className="flex-1 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-xs text-slate-900 dark:text-white"
+              />
+              <button
+                type="button"
+                onClick={() => setMobileCameraUrl(resolveDefaultMobileCameraUrl())}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+              >
+                {isAr ? 'استعادة الافتراضي' : 'Reset Default'}
+              </button>
+            </div>
           </div>
 
-          {cameraSource === 'mobile' && (
-            <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-slate-600 dark:text-slate-300">
-                  <span className="font-semibold">
-                    {isAr ? 'رابط البث الافتراضي (تجريبي محلي): ' : 'Stream URL (local demo): '}
-                  </span>
-                  <code className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200">
-                    {mobileCameraUrl}
-                  </code>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setEditingMobileUrl((v) => !v)}
-                  className="inline-flex items-center gap-1 text-[11px] font-bold text-raha-gold-600 dark:text-raha-gold-400 hover:underline"
-                >
-                  <Pencil className="w-3 h-3" />
-                  <span>{editingMobileUrl ? (isAr ? 'إخفاء' : 'Done') : isAr ? 'تعديل الرابط' : 'Edit URL'}</span>
-                </button>
-              </div>
-
-              {editingMobileUrl && (
-                <div className="flex flex-col sm:flex-row gap-2 pt-1">
-                  <input
-                    type="url"
-                    value={mobileCameraUrl}
-                    onChange={(e) => setMobileCameraUrl(e.target.value)}
-                    placeholder={resolveDefaultMobileCameraUrl()}
-                    className="flex-1 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-xs text-slate-900 dark:text-white"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setMobileCameraUrl(resolveDefaultMobileCameraUrl())}
-                    className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
-                  >
-                    {isAr ? 'استعادة الافتراضي' : 'Reset Default'}
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="font-semibold text-slate-600 dark:text-slate-300">
               {isAr ? 'الجانب المستهدف:' : 'Tracked Side:'}
             </span>
@@ -694,7 +666,7 @@ export default function LiveExerciseTracker({
             ))}
           </div>
         </div>
-      ) : null}
+      )}
 
       {/* Live Video Preview & Telemetry */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
@@ -897,17 +869,28 @@ export default function LiveExerciseTracker({
         </div>
       )}
 
-      {/* Controls: Start / Stop / Finish Session */}
+      {/* Controls: One-Click Start Mobile Camera AI / Laptop Camera / Stop / Finish */}
       <div className="flex flex-wrap items-center gap-2 pt-1">
         {!isTracking && !isBusy && (
-          <button
-            type="button"
-            onClick={handleStartTracking}
-            className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-raha-gold-600 to-raha-gold-500 hover:from-raha-gold-700 hover:to-raha-gold-600 text-white shadow-sm transition-all"
-          >
-            <Play className="w-4 h-4" />
-            <span>{isAr ? 'بدء التتبع بالكاميرا' : 'Start Camera Tracking'}</span>
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={() => void handleStartTracking('mobile')}
+              className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-raha-gold-600 to-raha-gold-500 hover:from-raha-gold-700 hover:to-raha-gold-600 text-white shadow-sm transition-all"
+            >
+              <Smartphone className="w-4 h-4" />
+              <span>{isAr ? 'بدء كاميرا الهاتف AI' : 'Start Mobile Camera AI'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleStartTracking('laptop')}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white border border-slate-700 transition-colors"
+            >
+              <Laptop className="w-4 h-4 text-raha-gold-400" />
+              <span>{isAr ? 'كاميرا الجهاز' : 'Laptop Camera'}</span>
+            </button>
+          </>
         )}
 
         {isTracking && (
