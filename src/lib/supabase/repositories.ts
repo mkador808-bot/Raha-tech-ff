@@ -97,6 +97,7 @@ export function mapExerciseRow(row: Record<string, unknown>): ExercisePrescripti
   return {
     id: String(row.id),
     bookingId: String(row.booking_id),
+    canonicalExerciseId: row.canonical_exercise_id ? String(row.canonical_exercise_id) : null,
     titleAr: String(row.title_ar ?? ''),
     titleEn: String(row.title_en ?? ''),
     targetArea: String(row.target_area ?? ''),

@@ -20,6 +20,7 @@ import {
   type BookingOwnershipRecord,
   type PrescriptionRecord,
 } from '@/lib/rehabilitation/session-persistence';
+import { verifyCvSummarySignature } from '@/lib/rehabilitation/cv-token';
 
 export async function GET(
   _request: NextRequest,
@@ -369,31 +370,110 @@ export async function POST(
         );
       }
 
-      const evalRes = await invokePythonAI<Record<string, unknown>>('evaluate_session', {
-        exercise_id: authz.resolvedExerciseId,
-        angles: Array.isArray(body.angles) ? body.angles : [],
-        measured_rom_deg: Number(body.measuredRomDeg ?? body.averageRom ?? 0),
-        target_rom_deg: Number(
-          body.targetRomDeg ?? authz.prescription.target_rom_angle ?? 80
-        ),
-        reps_completed: Number(body.validRepetitions ?? body.repsCompleted ?? 0),
-        pain_level: Number(body.painLevel ?? 0),
-        symptoms_text: String(body.symptomsText ?? ''),
-      });
+      const rawCvSummary =
+        body.cvSummary && typeof body.cvSummary === 'object'
+          ? (body.cvSummary as Record<string, unknown>)
+          : null;
+      const cvSummarySignature =
+        typeof body.cvSummarySignature === 'string' ? body.cvSummarySignature.trim() : '';
 
-      if (!evalRes.ok || !evalRes.data) {
-        return NextResponse.json(
-          { success: false, error: evalRes.error || 'AI session evaluation failed.' },
-          { status: 500 }
-        );
+      let aiData: Record<string, unknown>;
+      let sessionBody: Record<string, unknown> = body;
+
+      if (rawCvSummary) {
+        // Never trust client-supplied identity or exercise ownership inside cvSummary
+        const summaryPatientId = rawCvSummary.patient_id ? String(rawCvSummary.patient_id) : '';
+        const summaryExerciseId = rawCvSummary.exercise_id ? String(rawCvSummary.exercise_id) : '';
+
+        if (summaryPatientId && summaryPatientId !== auth.user.id) {
+          return NextResponse.json(
+            { success: false, error: 'CV session summary patient mismatch.' },
+            { status: 403 }
+          );
+        }
+        if (summaryExerciseId && summaryExerciseId !== authz.resolvedExerciseId) {
+          return NextResponse.json(
+            { success: false, error: 'CV session summary exercise does not match prescription.' },
+            { status: 403 }
+          );
+        }
+
+        const signatureVerified = cvSummarySignature
+          ? verifyCvSummarySignature(rawCvSummary, cvSummarySignature)
+          : false;
+
+        const romSummary = (rawCvSummary.rom_summary ?? {}) as Record<string, unknown>;
+        const repSummary = (rawCvSummary.repetition_summary ?? {}) as Record<string, unknown>;
+        const qualityReport = (rawCvSummary.movement_quality ?? {}) as Record<string, unknown>;
+
+        const avgRom =
+          romSummary.average_rom !== null && romSummary.average_rom !== undefined
+            ? Number(romSummary.average_rom)
+            : romSummary.max_rom !== null && romSummary.max_rom !== undefined
+              ? Number(romSummary.max_rom)
+              : null;
+
+        aiData = {
+          exercise_id: authz.resolvedExerciseId,
+          exercise_name: String(
+            rawCvSummary.exercise_name ??
+              authz.prescription.title_en ??
+              authz.prescription.title_ar ??
+              authz.resolvedExerciseId
+          ),
+          measured_rom_deg: avgRom,
+          target_rom_deg: authz.prescription.target_rom_angle ?? null,
+          movement_quality_grade: String(qualityReport.movement_consistency ?? 'unreliable'),
+          tracking_quality: String(qualityReport.tracking_quality ?? 'unreliable'),
+          signature_verified: signatureVerified,
+          cv_session_summary: rawCvSummary,
+        };
+
+        sessionBody = {
+          ...body,
+          externalSessionId: rawCvSummary.session_id ? String(rawCvSummary.session_id) : undefined,
+          configVersion: rawCvSummary.config_version ? String(rawCvSummary.config_version) : '1.0.0',
+          cameraView: rawCvSummary.camera_view ? String(rawCvSummary.camera_view) : 'unknown',
+          durationSec: Number(rawCvSummary.duration_sec ?? 0),
+          totalRepetitions: Number(repSummary.total_repetitions ?? 0),
+          validRepetitions: Number(repSummary.valid_repetitions ?? 0),
+          invalidRepetitions: Number(repSummary.invalid_repetitions ?? 0),
+          averageRom: avgRom,
+          maxRom:
+            romSummary.max_rom !== null && romSummary.max_rom !== undefined
+              ? Number(romSummary.max_rom)
+              : avgRom,
+          movementConsistency: String(qualityReport.movement_consistency ?? 'unreliable'),
+          trackingQuality: String(qualityReport.tracking_quality ?? 'unreliable'),
+          warnings: Array.isArray(rawCvSummary.warnings) ? rawCvSummary.warnings : [],
+        };
+      } else {
+        const evalRes = await invokePythonAI<Record<string, unknown>>('evaluate_session', {
+          exercise_id: authz.resolvedExerciseId,
+          angles: Array.isArray(body.angles) ? body.angles : [],
+          measured_rom_deg: Number(body.measuredRomDeg ?? body.averageRom ?? 0),
+          target_rom_deg: Number(
+            body.targetRomDeg ?? authz.prescription.target_rom_angle ?? 80
+          ),
+          reps_completed: Number(body.validRepetitions ?? body.repsCompleted ?? 0),
+          pain_level: Number(body.painLevel ?? 0),
+          symptoms_text: String(body.symptomsText ?? ''),
+        });
+
+        if (!evalRes.ok || !evalRes.data) {
+          return NextResponse.json(
+            { success: false, error: evalRes.error || 'AI session evaluation failed.' },
+            { status: 500 }
+          );
+        }
+        aiData = evalRes.data;
       }
 
-      const aiData = evalRes.data;
       const sessionInsert = buildRehabilitationSessionInsert({
         booking: bookingOwnership,
         prescription: authz.prescription,
         resolvedExerciseId: authz.resolvedExerciseId,
-        body,
+        body: sessionBody,
         aiEvaluation: aiData,
       });
 

@@ -111,6 +111,7 @@ export interface Booking {
 export interface ExercisePrescription {
   id: string;
   bookingId: string;
+  canonicalExerciseId?: string | null;
   titleAr: string;
   titleEn: string;
   targetArea: string;

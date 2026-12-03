@@ -68,6 +68,7 @@ export default function WorkspacePage() {
 
   // Doctor new exercise form state
   const [showAddExerciseModal, setShowAddExerciseModal] = useState(false);
+  const [newExCanonicalId, setNewExCanonicalId] = useState('seated_knee_extension');
   const [newExTitle, setNewExTitle] = useState('');
   const [newExArea, setNewExArea] = useState('');
   const [newExReps, setNewExReps] = useState(10);
@@ -147,6 +148,7 @@ export default function WorkspacePage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'add_exercise',
+          canonicalExerciseId: newExCanonicalId,
           titleAr: newExTitle,
           titleEn: newExTitle,
           targetArea: newExArea || 'المفصل المستهدف',
@@ -181,40 +183,11 @@ export default function WorkspacePage() {
     }
   };
 
-  const handleSessionComplete = async (reps: number) => {
-    const nextSessionNum = romPoints.length + 1;
-    const currentAngle = romPoints[romPoints.length - 1]?.measuredAngle || 45;
-    const nextAngle = Math.min(85, currentAngle + 6);
-
-    try {
-      const res = await fetch(`/api/workspace/${bookingId}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'add_session',
-          exerciseId: 'seated_knee_extension',
-          measuredRomDeg: nextAngle,
-          targetRomDeg: 80,
-          repsCompleted: reps,
-          painLevel: 0,
-        }),
-      });
-      const data = await res.json();
-      if (data.success) {
-        setRomPoints((prev) => [
-          ...prev,
-          {
-            date: new Date().toISOString().split('T')[0],
-            sessionNumber: nextSessionNum,
-            measuredAngle: nextAngle,
-            targetAngle: 80,
-            jointName: data.evaluation?.exercise_name || 'المدى الحركي المستهدف (ROM)',
-          },
-        ]);
-      }
-    } catch (err) {
-      console.error('Session record error', err);
+  const handleSessionSaved = (payload: { session: unknown; romPoint: unknown }) => {
+    if (payload.romPoint && typeof payload.romPoint === 'object') {
+      setRomPoints((prev) => [...prev, payload.romPoint as RomProgressPoint]);
     }
+    void fetchWorkspaceData();
   };
 
   if (loading) {
@@ -374,13 +347,15 @@ export default function WorkspacePage() {
               </div>
 
               {/* Doctor can add new exercise */}
-              <button
-                onClick={() => setShowAddExerciseModal(true)}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:bg-slate-800 transition-colors"
-              >
-                <PlusCircle className="w-4 h-4 text-raha-gold-500" />
-                <span>{language === 'ar' ? 'إضافة تمرين جديد (للطبيب)' : 'Add Exercise'}</span>
-              </button>
+              {role === 'doctor' && (
+                <button
+                  onClick={() => setShowAddExerciseModal(true)}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:bg-slate-800 transition-colors"
+                >
+                  <PlusCircle className="w-4 h-4 text-raha-gold-500" />
+                  <span>{language === 'ar' ? 'إضافة تمرين جديد (للطبيب)' : 'Add Exercise'}</span>
+                </button>
+              )}
             </div>
 
             {/* Exercises Grid / Players */}
@@ -389,7 +364,9 @@ export default function WorkspacePage() {
                 <ExercisePlayer
                   key={ex.id}
                   exercise={ex}
-                  onSessionComplete={handleSessionComplete}
+                  bookingId={bookingId}
+                  userRole={role}
+                  onSessionSaved={handleSessionSaved}
                 />
               ))}
             </div>
@@ -403,6 +380,30 @@ export default function WorkspacePage() {
                   </h3>
 
                   <form onSubmit={handleAddExercise} className="space-y-3 text-xs">
+                    <div>
+                      <label className="block font-semibold mb-1">
+                        {language === 'ar' ? 'نموذج التمرين المدعوم بالذكاء الاصطناعي' : 'AI Trackable Exercise Model'}
+                      </label>
+                      <select
+                        value={newExCanonicalId}
+                        onChange={(e) => setNewExCanonicalId(e.target.value)}
+                        className="w-full p-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                      >
+                        <option value="seated_knee_extension">Seated Knee Extension (seated_knee_extension)</option>
+                        <option value="straight_leg_raise">Straight Leg Raise (straight_leg_raise)</option>
+                        <option value="supported_squat">Supported Squat (supported_squat)</option>
+                        <option value="standing_hip_abduction">Standing Hip Abduction (standing_hip_abduction)</option>
+                        <option value="standing_knee_flexion">Standing Knee Flexion (standing_knee_flexion)</option>
+                        <option value="shoulder_flexion">Shoulder Flexion (shoulder_flexion)</option>
+                        <option value="shoulder_abduction">Shoulder Abduction (shoulder_abduction)</option>
+                        <option value="biceps_curl">Biceps Curl (biceps_curl)</option>
+                        <option value="elbow_extension">Elbow Extension (elbow_extension)</option>
+                        <option value="glute_bridge">Glute Bridge (glute_bridge)</option>
+                        <option value="heel_raises">Heel Raises (heel_raises)</option>
+                        <option value="wall_push_ups">Wall Push-Ups (wall_push_ups)</option>
+                        <option value="seated_marching">Seated Marching (seated_marching)</option>
+                      </select>
+                    </div>
                     <div>
                       <label className="block font-semibold mb-1">{language === 'ar' ? 'اسم التمرين' : 'Exercise Name'}</label>
                       <input
