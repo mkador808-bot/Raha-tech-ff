@@ -482,6 +482,7 @@ class ExerciseSessionEngine:
                     "landmark_confidence": spec.tracking_confidence,
                     "last_transition_reason": spec.last_transition_reason,
                     "rejection_reason": spec.rejection_reason,
+                    **(spec.diagnostics_extra or {}),
                 },
             )
 

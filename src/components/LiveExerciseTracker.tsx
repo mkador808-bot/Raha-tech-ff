@@ -82,9 +82,27 @@ interface SessionFrameUpdate {
     camera_view?: string;
     camera_view_supported?: boolean;
     phase?: string;
+    previous_phase?: string;
     landmark_confidence?: number;
     last_transition_reason?: string | null;
     rejection_reason?: string | null;
+    // Elbow Extension dedicated live diagnostics (from backend analyzer)
+    raw_left_elbow?: number | null;
+    raw_right_elbow?: number | null;
+    smoothed_left_elbow?: number | null;
+    smoothed_right_elbow?: number | null;
+    shoulder_elevation?: number | null;
+    torso_lean?: number | null;
+    hip_visible?: boolean;
+    landmark_visibility?: {
+      shoulder?: number | null;
+      elbow?: number | null;
+      wrist?: number | null;
+      hip?: number | null;
+    };
+    valid_repetitions?: number;
+    invalid_repetitions?: number;
+    blocking_condition?: string | null;
   };
 }
 
@@ -1215,6 +1233,44 @@ export default function LiveExerciseTracker({
                         .join(', ')
                     : 'none'}
                 </div>
+                {latestUpdate?.diagnostics?.blocking_condition !== undefined && (
+                  <div className="pt-1 mt-1 border-t border-sky-500/20 space-y-0.5">
+                    <div>
+                      <span className="text-slate-500">raw L/R elbow:</span>{' '}
+                      {latestUpdate.diagnostics.raw_left_elbow != null ? `${latestUpdate.diagnostics.raw_left_elbow.toFixed(1)}°` : '--'} /{' '}
+                      {latestUpdate.diagnostics.raw_right_elbow != null ? `${latestUpdate.diagnostics.raw_right_elbow.toFixed(1)}°` : '--'}
+                      {' · '}
+                      <span className="text-slate-500">smooth L/R:</span>{' '}
+                      {latestUpdate.diagnostics.smoothed_left_elbow != null ? `${latestUpdate.diagnostics.smoothed_left_elbow.toFixed(1)}°` : '--'} /{' '}
+                      {latestUpdate.diagnostics.smoothed_right_elbow != null ? `${latestUpdate.diagnostics.smoothed_right_elbow.toFixed(1)}°` : '--'}
+                    </div>
+                    <div>
+                      <span className="text-slate-500">sh_elev:</span>{' '}
+                      {latestUpdate.diagnostics.shoulder_elevation != null ? `${latestUpdate.diagnostics.shoulder_elevation.toFixed(1)}°` : '--'}
+                      {' · '}
+                      <span className="text-slate-500">torso_lean:</span>{' '}
+                      {latestUpdate.diagnostics.torso_lean != null ? `${latestUpdate.diagnostics.torso_lean.toFixed(1)}°` : '--'}
+                      {' · '}
+                      <span className="text-slate-500">prev→phase:</span>{' '}
+                      {latestUpdate.diagnostics.previous_phase || '--'}→{latestUpdate.diagnostics.phase || currentPhase}
+                    </div>
+                    {latestUpdate.diagnostics.landmark_visibility && (
+                      <div>
+                        <span className="text-slate-500">vis (sh/el/wr/hp):</span>{' '}
+                        {latestUpdate.diagnostics.landmark_visibility.shoulder ?? '--'} /{' '}
+                        {latestUpdate.diagnostics.landmark_visibility.elbow ?? '--'} /{' '}
+                        {latestUpdate.diagnostics.landmark_visibility.wrist ?? '--'} /{' '}
+                        {latestUpdate.diagnostics.landmark_visibility.hip ?? '--'}
+                      </div>
+                    )}
+                    <div>
+                      <span className="text-slate-500">blocking:</span>{' '}
+                      <span className="text-amber-300">
+                        {latestUpdate.diagnostics.blocking_condition || 'none'}
+                      </span>
+                    </div>
+                  </div>
+                )}
                 {latestUpdate?.diagnostics?.last_transition_reason && (
                   <div>
                     <span className="text-slate-500">transition:</span>{' '}

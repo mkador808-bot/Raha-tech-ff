@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from raha_ai_engine.computer_vision.joint_angle_calculator import compute_three_point_angle_2d
 from raha_ai_engine.schemas.common import DataProvenance, SeverityLevel, WarningItem
@@ -139,6 +139,7 @@ class SpecializedFrameOutput:
     selected_side: str = "bilateral"
     last_transition_reason: str | None = None
     rejection_reason: str | None = None
+    diagnostics_extra: dict[str, Any] = field(default_factory=dict)
 
 
 def extract_overlay_landmarks(
@@ -1031,9 +1032,10 @@ class ElbowExtensionAnalyzer(BaseSpecializedAnalyzer):
         max_shoulder_elevation_deg: float = 35.0,
         max_torso_lean_deg: float = 15.0,
         min_cooldown_sec: float = 0.4,
+        ema_alpha: float = 0.6,
         **kwargs,
     ) -> None:
-        super().__init__(**kwargs)
+        super().__init__(ema_alpha=ema_alpha, **kwargs)
         self._start_elbow_min = start_elbow_min_deg
         self._peak_elbow_max = peak_elbow_max_deg
         self._max_shoulder_elevation = max_shoulder_elevation_deg
@@ -1042,18 +1044,20 @@ class ElbowExtensionAnalyzer(BaseSpecializedAnalyzer):
         self._last_rep_completed_ts: float | None = None
         self._min_elbow_in_rep: float = 180.0
         self._selected_arm: Literal["left", "right"] = "right"
+        self._locked_arm: Literal["left", "right"] | None = None
+        self._previous_phase: SpecializedPhase = "START"
+        self._sh_elev_violation_frames: int = 0
+        self._torso_lean_violation_frames: int = 0
+        self._rep_violation_codes: list[str] = []
 
-    def _select_best_arm(self, landmarks: dict[str, LandmarkPoint]) -> Literal["left", "right"]:
-        def _arm_score(side: str) -> float:
-            names = (f"{side}_shoulder", f"{side}_elbow", f"{side}_wrist", f"{side}_hip")
-            vis = [
-                landmarks[n].visibility
-                for n in names
-                if n in landmarks and math.isfinite(landmarks[n].visibility)
-            ]
-            return sum(vis) / len(names) if vis else 0.0
-
-        return "left" if _arm_score("left") > _arm_score("right") else "right"
+    def _arm_visibility_score(self, landmarks: dict[str, LandmarkPoint], side: str) -> float:
+        names = (f"{side}_shoulder", f"{side}_elbow", f"{side}_wrist")
+        vis = [
+            landmarks[n].visibility
+            for n in names
+            if n in landmarks and math.isfinite(landmarks[n].visibility)
+        ]
+        return sum(vis) / len(names) if vis else 0.0
 
     def _lm_strictly_visible(self, landmarks: dict[str, LandmarkPoint], name: str) -> LandmarkPoint | None:
         """Require landmark visibility strictly > visibility threshold (default 0.65)."""
@@ -1065,6 +1069,84 @@ class ElbowExtensionAnalyzer(BaseSpecializedAnalyzer):
         if lm.visibility <= self._vis_thresh:
             return None
         return lm
+
+    def _raw_visibility(self, landmarks: dict[str, LandmarkPoint], name: str) -> float | None:
+        lm = landmarks.get(name)
+        if lm is None or not math.isfinite(lm.visibility):
+            return None
+        return round(float(lm.visibility), 3)
+
+    def _compute_arm_angles(
+        self,
+        landmarks: dict[str, LandmarkPoint],
+        side: Literal["left", "right"],
+        *,
+        image_width: int | None,
+        image_height: int | None,
+    ) -> tuple[float | None, float | None, float | None, float | None, bool, tuple[LandmarkPoint | None, LandmarkPoint | None, LandmarkPoint | None, LandmarkPoint | None]]:
+        """Compute (raw_elbow, smooth_elbow, raw_sh_elev, smooth_sh_elev, hip_visible, (sh, el, wr, hp)) for one side."""
+        sh = self._lm_strictly_visible(landmarks, f"{side}_shoulder")
+        el = self._lm_strictly_visible(landmarks, f"{side}_elbow")
+        wr = self._lm_strictly_visible(landmarks, f"{side}_wrist")
+        hp = self._lm_strictly_visible(landmarks, f"{side}_hip")
+
+        if sh is None or el is None or wr is None:
+            return (None, None, None, None, hp is not None, (sh, el, wr, hp))
+
+        raw_elbow = calculate_angle(sh, el, wr, image_width=image_width, image_height=image_height)
+        # If hip is cropped below a laptop webcam frame, fall back to vertical downward axis below shoulder
+        ref_hip: LandmarkPoint | tuple[float, float] = hp if hp is not None else (sh.x, sh.y + 0.25)
+        raw_sh_elev = calculate_angle(ref_hip, sh, el, image_width=image_width, image_height=image_height)
+
+        smooth_elbow = self._smoother.update(f"{side}_elbow", raw_elbow)
+        smooth_sh_elev = self._smoother.update(f"{side}_shoulder_elevation", raw_sh_elev)
+        return (
+            round(raw_elbow, 2) if raw_elbow is not None else None,
+            smooth_elbow,
+            round(raw_sh_elev, 2) if raw_sh_elev is not None else None,
+            smooth_sh_elev,
+            hp is not None,
+            (sh, el, wr, hp),
+        )
+
+    def _select_active_arm(
+        self,
+        landmarks: dict[str, LandmarkPoint],
+        *,
+        left_elbow: float | None,
+        right_elbow: float | None,
+        enter_moving: float,
+    ) -> Literal["left", "right"] | None:
+        left_ok = left_elbow is not None
+        right_ok = right_elbow is not None
+        if not left_ok and not right_ok:
+            return None
+
+        # Keep active arm locked throughout a repetition (MOVING / PEAK / RETURN)
+        # so visibility dips when the forearm crosses the torso never switch to the resting arm.
+        if self._phase in ("MOVING", "PEAK", "RETURN") and self._locked_arm is not None:
+            if self._locked_arm == "left" and left_ok:
+                return "left"
+            if self._locked_arm == "right" and right_ok:
+                return "right"
+
+        if left_ok and not right_ok:
+            return "left"
+        if right_ok and not left_ok:
+            return "right"
+
+        # Both arms strictly visible in START/COMPLETED: prefer whichever arm is actively flexing
+        assert left_elbow is not None and right_elbow is not None
+        left_flexing = left_elbow < enter_moving
+        right_flexing = right_elbow < enter_moving
+        if left_flexing and not right_flexing:
+            return "left"
+        if right_flexing and not left_flexing:
+            return "right"
+        if left_flexing and right_flexing:
+            return "left" if left_elbow < right_elbow else "right"
+
+        return "left" if self._arm_visibility_score(landmarks, "left") > self._arm_visibility_score(landmarks, "right") else "right"
 
     def process_pose_frame(
         self,
@@ -1078,42 +1160,124 @@ class ElbowExtensionAnalyzer(BaseSpecializedAnalyzer):
             "elbow": {"start_min": self._start_elbow_min, "peak_max": self._peak_elbow_max},
             "shoulder_elevation": {"min": 0.0, "max": self._max_shoulder_elevation},
         }
+        prev_phase = self._phase
+        enter_moving = self._start_elbow_min - self._hysteresis
+
         if not pose_result.detected or not pose_result.landmarks:
-            return self._handle_dropout(pose_result.timestamp_sec, overlay, 0.0, targets)
+            out = self._handle_dropout(pose_result.timestamp_sec, overlay, 0.0, targets, reason="No pose detected in frame")
+            if self._phase == "START" and prev_phase != "START":
+                self._locked_arm = None
+                self._sh_elev_violation_frames = 0
+                self._torso_lean_violation_frames = 0
+                self._rep_violation_codes = []
+            self._previous_phase = prev_phase
+            out.selected_side = self._selected_arm
+            out.diagnostics_extra = {
+                "raw_left_elbow": None,
+                "raw_right_elbow": None,
+                "smoothed_left_elbow": None,
+                "smoothed_right_elbow": None,
+                "selected_side": self._selected_arm,
+                "shoulder_elevation": None,
+                "torso_lean": None,
+                "landmark_visibility": {"shoulder": None, "elbow": None, "wrist": None, "hip": None},
+                "phase": self._phase,
+                "previous_phase": prev_phase,
+                "analyzer_status": "waiting_for_pose",
+                "valid_repetitions": self._valid_reps,
+                "invalid_repetitions": self._invalid_reps,
+                "blocking_condition": "no_pose_detected",
+            }
+            return out
 
-        arm = self._select_best_arm(pose_result.landmarks)
+        l_raw_el, l_el, l_raw_sh, l_sh_elev, l_hip_vis, l_lms = self._compute_arm_angles(
+            pose_result.landmarks, "left", image_width=image_width, image_height=image_height
+        )
+        r_raw_el, r_el, r_raw_sh, r_sh_elev, r_hip_vis, r_lms = self._compute_arm_angles(
+            pose_result.landmarks, "right", image_width=image_width, image_height=image_height
+        )
+
+        arm = self._select_active_arm(
+            pose_result.landmarks,
+            left_elbow=l_el,
+            right_elbow=r_el,
+            enter_moving=enter_moving,
+        )
+
+        if arm is None:
+            # Report exact visibility of the best candidate arm so user sees which landmark is missing
+            cand = "left" if self._arm_visibility_score(pose_result.landmarks, "left") > self._arm_visibility_score(pose_result.landmarks, "right") else "right"
+            vis_map = {
+                "shoulder": self._raw_visibility(pose_result.landmarks, f"{cand}_shoulder"),
+                "elbow": self._raw_visibility(pose_result.landmarks, f"{cand}_elbow"),
+                "wrist": self._raw_visibility(pose_result.landmarks, f"{cand}_wrist"),
+                "hip": self._raw_visibility(pose_result.landmarks, f"{cand}_hip"),
+            }
+            low_parts = [
+                f"{k}={v}" for k, v in (("shoulder", vis_map["shoulder"]), ("elbow", vis_map["elbow"]), ("wrist", vis_map["wrist"]))
+                if v is None or v <= self._vis_thresh
+            ]
+            blocking = f"blocked_by_low_visibility ({', '.join(low_parts)} <= {self._vis_thresh})"
+            out = self._handle_dropout(
+                pose_result.timestamp_sec,
+                overlay,
+                pose_result.overall_confidence,
+                targets,
+                reason=blocking,
+            )
+            if self._phase == "START" and prev_phase != "START":
+                self._locked_arm = None
+                self._sh_elev_violation_frames = 0
+                self._torso_lean_violation_frames = 0
+                self._rep_violation_codes = []
+            self._previous_phase = prev_phase
+            out.selected_side = cand
+            out.diagnostics_extra = {
+                "raw_left_elbow": l_raw_el,
+                "raw_right_elbow": r_raw_el,
+                "smoothed_left_elbow": l_el,
+                "smoothed_right_elbow": r_el,
+                "selected_side": cand,
+                "shoulder_elevation": None,
+                "torso_lean": None,
+                "landmark_visibility": vis_map,
+                "phase": self._phase,
+                "previous_phase": prev_phase,
+                "analyzer_status": "waiting_for_visible_landmarks",
+                "valid_repetitions": self._valid_reps,
+                "invalid_repetitions": self._invalid_reps,
+                "blocking_condition": blocking,
+            }
+            return out
+
         self._selected_arm = arm
-        sh = self._lm_strictly_visible(pose_result.landmarks, f"{arm}_shoulder")
-        el = self._lm_strictly_visible(pose_result.landmarks, f"{arm}_elbow")
-        wr = self._lm_strictly_visible(pose_result.landmarks, f"{arm}_wrist")
-        hp = self._lm_strictly_visible(pose_result.landmarks, f"{arm}_hip")
+        if arm == "left":
+            elbow, sh_elev, hip_vis, (sh, el, wr, hp) = l_el, l_sh_elev, l_hip_vis, l_lms
+        else:
+            elbow, sh_elev, hip_vis, (sh, el, wr, hp) = r_el, r_sh_elev, r_hip_vis, r_lms
 
-        if sh is None or el is None or wr is None or hp is None:
+        if elbow is None or sh_elev is None or sh is None or el is None or wr is None:
             return self._handle_dropout(
                 pose_result.timestamp_sec, overlay, pose_result.overall_confidence, targets
             )
 
-        raw_elbow = calculate_angle(sh, el, wr, image_width=image_width, image_height=image_height)
-        raw_sh_elev = calculate_angle(hp, sh, el, image_width=image_width, image_height=image_height)
-        elbow = self._smoother.update("elbow", raw_elbow)
-        sh_elev = self._smoother.update("shoulder_elevation", raw_sh_elev)
-        if elbow is None or sh_elev is None:
-            return self._handle_dropout(
-                pose_result.timestamp_sec, overlay, pose_result.overall_confidence, targets
-            )
-
-        # Upper-body stability: prefer bilateral shoulder/hip midpoint if both sides visible, else active shoulder->hip
+        # Upper-body stability: scale by image dimensions so 16:9 webcams report true geometric lean
+        w_scale = float(image_width) if image_width and image_width > 0 else 1.0
+        h_scale = float(image_height) if image_height and image_height > 0 else 1.0
         l_sh = self._lm_strictly_visible(pose_result.landmarks, "left_shoulder")
         r_sh = self._lm_strictly_visible(pose_result.landmarks, "right_shoulder")
         l_hp = self._lm_strictly_visible(pose_result.landmarks, "left_hip")
         r_hp = self._lm_strictly_visible(pose_result.landmarks, "right_hip")
         if l_sh and r_sh and l_hp and r_hp:
-            dx = abs(((l_sh.x + r_sh.x) / 2.0) - ((l_hp.x + r_hp.x) / 2.0))
-            dy = max(1e-6, abs(((l_hp.y + r_hp.y) / 2.0) - ((l_sh.y + r_sh.y) / 2.0)))
+            dx = abs(((l_sh.x + r_sh.x) / 2.0) - ((l_hp.x + r_hp.x) / 2.0)) * w_scale
+            dy = max(1e-6, abs(((l_hp.y + r_hp.y) / 2.0) - ((l_sh.y + r_sh.y) / 2.0)) * h_scale)
+            torso_lean = self._smoother.update("torso_lean", round(math.degrees(math.atan2(dx, dy)), 2)) or 0.0
+        elif hp is not None:
+            dx = abs(sh.x - hp.x) * w_scale
+            dy = max(1e-6, abs(hp.y - sh.y) * h_scale)
+            torso_lean = self._smoother.update("torso_lean", round(math.degrees(math.atan2(dx, dy)), 2)) or 0.0
         else:
-            dx = abs(sh.x - hp.x)
-            dy = max(1e-6, abs(hp.y - sh.y))
-        torso_lean = self._smoother.update("torso_lean", round(math.degrees(math.atan2(dx, dy)), 2)) or 0.0
+            torso_lean = 0.0
 
         ts = pose_result.timestamp_sec
         self._last_valid_ts = ts
@@ -1123,11 +1287,12 @@ class ElbowExtensionAnalyzer(BaseSpecializedAnalyzer):
         warnings: list[WarningItem] = []
         feedback: list[str] = []
 
-        # Confirmed form violations (only evaluated on high-confidence landmarks)
+        # Confirmed form violations: warn immediately, and latch rep-blocking violation on sustained
+        # (>= 2 consecutive frames) compensation so single-frame MediaPipe jitter never kills a valid rep.
         form_violation_now = False
         if sh_elev > self._max_shoulder_elevation:
             form_violation_now = True
-            self._rep_had_warning = True
+            self._sh_elev_violation_frames += 1
             self._all_warning_codes.append("SHOULDER_ELEVATION")
             warnings.append(
                 WarningItem(
@@ -1138,10 +1303,16 @@ class ElbowExtensionAnalyzer(BaseSpecializedAnalyzer):
                 )
             )
             feedback.append("Keep your shoulder relaxed and down. Don't shrug.")
+            if self._sh_elev_violation_frames >= DEFAULT_PEAK_CONFIRM_FRAMES:
+                self._rep_had_warning = True
+                if "SHOULDER_ELEVATION" not in self._rep_violation_codes:
+                    self._rep_violation_codes.append("SHOULDER_ELEVATION")
+        else:
+            self._sh_elev_violation_frames = 0
 
         if torso_lean > self._max_torso_lean:
             form_violation_now = True
-            self._rep_had_warning = True
+            self._torso_lean_violation_frames += 1
             self._all_warning_codes.append("UPPER_BODY_INSTABILITY")
             warnings.append(
                 WarningItem(
@@ -1152,24 +1323,40 @@ class ElbowExtensionAnalyzer(BaseSpecializedAnalyzer):
                 )
             )
             feedback.append("Keep your upper body steady.")
+            if self._torso_lean_violation_frames >= DEFAULT_PEAK_CONFIRM_FRAMES:
+                self._rep_had_warning = True
+                if "UPPER_BODY_INSTABILITY" not in self._rep_violation_codes:
+                    self._rep_violation_codes.append("UPPER_BODY_INSTABILITY")
+        else:
+            self._torso_lean_violation_frames = 0
 
         if not form_violation_now:
             self._alignment_ok_frames += 1
 
         # Repetition state machine: START (>155) -> MOVING -> PEAK (<65, 2-frame confirm) -> RETURN -> COMPLETED (>155)
         rep_completed = False
-        enter_moving = self._start_elbow_min - self._hysteresis
+        transition_reason = f"stay_{self._phase} ({arm}_elbow={elbow:.1f}°, sh_elev={sh_elev:.1f}°)"
+        blocking_condition = "none"
 
         if self._phase in ("START", "COMPLETED"):
             if elbow < enter_moving:
                 self._phase = "MOVING"
+                self._locked_arm = arm
                 self._rep_start_ts = ts
                 self._peak_reached = False
                 self._peak_confirm_count = 0
-                self._rep_had_warning = form_violation_now
+                self._rep_had_warning = (
+                    self._sh_elev_violation_frames >= DEFAULT_PEAK_CONFIRM_FRAMES
+                    or self._torso_lean_violation_frames >= DEFAULT_PEAK_CONFIRM_FRAMES
+                )
+                self._rep_violation_codes = []
                 self._min_elbow_in_rep = elbow
+                transition_reason = f"{prev_phase}->MOVING ({arm}_elbow={elbow:.1f}° < {enter_moving:.1f}°)"
+                blocking_condition = f"peak_not_reached ({arm}_elbow={elbow:.1f}° >= {self._peak_elbow_max:.1f}°)"
             else:
                 self._phase = "START"
+                self._locked_arm = None
+                blocking_condition = f"waiting_for_flexion ({arm}_elbow={elbow:.1f}° >= {enter_moving:.1f}°)"
 
         elif self._phase == "MOVING":
             self._min_elbow_in_rep = min(self._min_elbow_in_rep, elbow)
@@ -1178,6 +1365,10 @@ class ElbowExtensionAnalyzer(BaseSpecializedAnalyzer):
                 if self._peak_confirm_count >= DEFAULT_PEAK_CONFIRM_FRAMES:
                     self._phase = "PEAK"
                     self._peak_reached = True
+                    transition_reason = f"MOVING->PEAK ({arm}_elbow={elbow:.1f}° < {self._peak_elbow_max:.1f}° x{self._peak_confirm_count})"
+                    blocking_condition = f"waiting_for_extension_from_peak ({arm}_elbow={elbow:.1f}° <= {self._peak_elbow_max + self._hysteresis:.1f}°)"
+                else:
+                    blocking_condition = f"confirming_peak ({self._peak_confirm_count}/{DEFAULT_PEAK_CONFIRM_FRAMES} frames < {self._peak_elbow_max:.1f}°)"
             elif elbow > self._start_elbow_min:
                 # Returned to START without reaching PEAK -> incomplete repetition
                 if self._min_elbow_in_rep < (enter_moving - 15.0):
@@ -1193,36 +1384,67 @@ class ElbowExtensionAnalyzer(BaseSpecializedAnalyzer):
                         )
                     )
                     feedback.append("Complete the movement through the target range.")
+                    transition_reason = f"MOVING->START_INCOMPLETE (min_elbow={self._min_elbow_in_rep:.1f}° >= {self._peak_elbow_max:.1f}°)"
+                    blocking_condition = f"incomplete_rom (min_elbow={self._min_elbow_in_rep:.1f}° never reached < {self._peak_elbow_max:.1f}°)"
+                else:
+                    transition_reason = f"MOVING->START (returned above {self._start_elbow_min:.1f}°)"
+                    blocking_condition = f"waiting_for_flexion ({arm}_elbow={elbow:.1f}° >= {enter_moving:.1f}°)"
                 self._phase = "START"
+                self._locked_arm = None
                 self._rep_start_ts = None
+                self._rep_violation_codes = []
+            else:
+                self._peak_confirm_count = 0
+                blocking_condition = f"peak_not_reached ({arm}_elbow={elbow:.1f}° >= {self._peak_elbow_max:.1f}°)"
 
         elif self._phase == "PEAK":
             self._min_elbow_in_rep = min(self._min_elbow_in_rep, elbow)
             if elbow > self._peak_elbow_max + self._hysteresis:
                 self._phase = "RETURN"
+                transition_reason = f"PEAK->RETURN ({arm}_elbow={elbow:.1f}° > {self._peak_elbow_max + self._hysteresis:.1f}°)"
+                blocking_condition = f"returning_to_start ({arm}_elbow={elbow:.1f}° <= {self._start_elbow_min:.1f}°)"
+            else:
+                blocking_condition = f"holding_peak_extend_arm ({arm}_elbow={elbow:.1f}° <= {self._peak_elbow_max + self._hysteresis:.1f}°)"
 
         elif self._phase == "RETURN":
             if elbow > self._start_elbow_min:
+                elapsed_cooldown = (
+                    (ts - self._last_rep_completed_ts)
+                    if self._last_rep_completed_ts is not None
+                    else self._min_cooldown_sec
+                )
                 cooldown_ok = (
                     self._last_rep_completed_ts is None
-                    or (ts - self._last_rep_completed_ts) >= self._min_cooldown_sec
+                    or elapsed_cooldown >= self._min_cooldown_sec
                 )
                 if cooldown_ok:
-                    if form_violation_now or self._rep_had_warning:
-                        # Do NOT increment valid repetitions while a confirmed form violation occurred
+                    if self._rep_had_warning:
+                        # Do NOT increment valid repetitions when a sustained form violation occurred
                         self._invalid_reps += 1
                         self._rom_scores.append(65.0)
+                        causes = ",".join(self._rep_violation_codes) or "FORM_VIOLATION"
+                        transition_reason = f"RETURN->COMPLETED_INVALID (blocked by {causes})"
+                        blocking_condition = f"blocked_by_sustained_form_violation ({causes})"
                     else:
                         self._valid_reps += 1
                         rep_completed = True
                         self._rom_scores.append(100.0)
                         feedback.append("Smooth elbow extension! Great control.")
+                        transition_reason = f"RETURN->COMPLETED_VALID (rep #{self._valid_reps}, {arm}_elbow={elbow:.1f}°)"
+                        blocking_condition = "none (repetition completed)"
                     self._last_rep_completed_ts = ts
+                else:
+                    transition_reason = f"RETURN->COMPLETED_COOLDOWN ({elapsed_cooldown:.2f}s < {self._min_cooldown_sec:.2f}s)"
+                    blocking_condition = f"blocked_by_cooldown ({elapsed_cooldown:.2f}s < {self._min_cooldown_sec:.2f}s)"
                 self._phase = "COMPLETED"
+                self._locked_arm = None
                 self._peak_reached = False
                 self._peak_confirm_count = 0
                 self._rep_start_ts = None
                 self._rep_had_warning = False
+                self._rep_violation_codes = []
+            else:
+                blocking_condition = f"returning_to_start ({arm}_elbow={elbow:.1f}° <= {self._start_elbow_min:.1f}°)"
 
         if not feedback:
             if self._phase == "START":
@@ -1232,9 +1454,22 @@ class ElbowExtensionAnalyzer(BaseSpecializedAnalyzer):
             else:
                 feedback.append("Keep your shoulder relaxed and upper body steady.")
 
-        vis_vals = [sh.visibility, el.visibility, wr.visibility, hp.visibility]
+        vis_vals = [sh.visibility, el.visibility, wr.visibility]
+        if hp is not None:
+            vis_vals.append(hp.visibility)
         conf = round(sum(vis_vals) / len(vis_vals), 3)
         breakdown = self._compute_form_breakdown()
+        self._previous_phase = prev_phase
+
+        vis_map = {
+            "shoulder": round(float(sh.visibility), 3),
+            "elbow": round(float(el.visibility), 3),
+            "wrist": round(float(wr.visibility), 3),
+            "hip": round(float(hp.visibility), 3) if hp is not None else self._raw_visibility(pose_result.landmarks, f"{arm}_hip"),
+        }
+        rejection = warnings[0].message if warnings else (
+            blocking_condition if blocking_condition.startswith("blocked_") else None
+        )
 
         return SpecializedFrameOutput(
             phase=self._phase,
@@ -1259,8 +1494,25 @@ class ElbowExtensionAnalyzer(BaseSpecializedAnalyzer):
             has_technique_warning=len(warnings) > 0,
             overlay_landmarks=overlay,
             selected_side=arm,
-            last_transition_reason=f"phase={self._phase} (elbow={elbow:.1f}°, sh_elev={sh_elev:.1f}°)",
-            rejection_reason=warnings[0].message if warnings else None,
+            last_transition_reason=transition_reason,
+            rejection_reason=rejection,
+            diagnostics_extra={
+                "raw_left_elbow": l_raw_el,
+                "raw_right_elbow": r_raw_el,
+                "smoothed_left_elbow": l_el,
+                "smoothed_right_elbow": r_el,
+                "selected_side": arm,
+                "shoulder_elevation": sh_elev,
+                "torso_lean": torso_lean,
+                "hip_visible": hip_vis,
+                "landmark_visibility": vis_map,
+                "phase": self._phase,
+                "previous_phase": prev_phase,
+                "analyzer_status": "active",
+                "valid_repetitions": self._valid_reps,
+                "invalid_repetitions": self._invalid_reps,
+                "blocking_condition": blocking_condition,
+            },
         )
 
 
