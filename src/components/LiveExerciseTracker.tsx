@@ -4,8 +4,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLanguage } from '@/context/LanguageContext';
 import type { ExercisePrescription } from '@/lib/types';
 import {
-  normalizeMobileCameraStreamUrl,
-  resolveDefaultMobileCameraUrl,
+  DEFAULT_MOBILE_CAMERA_HOST,
+  cancelMobileCameraPrompt,
+  clearActiveMobileCameraSession,
+  createInitialMobileCameraPromptState,
+  openMobileCameraPrompt,
+  submitMobileCameraPrompt,
+  validateMobileCameraUrl,
+  type MobileCameraPromptState,
 } from '@/lib/rehabilitation/mobile-camera';
 import { ExerciseAudioAlerts } from '@/lib/rehabilitation/audio-alerts';
 import {
@@ -240,8 +246,8 @@ export default function LiveExerciseTracker({
   const prevValidRepsRef = useRef<number>(0);
 
   const [cameraSource, setCameraSource] = useState<CameraSource>(initialCameraSource);
-  const [mobileCameraUrl, setMobileCameraUrl] = useState<string>(() =>
-    resolveDefaultMobileCameraUrl()
+  const [mobilePrompt, setMobilePrompt] = useState<MobileCameraPromptState>(() =>
+    createInitialMobileCameraPromptState()
   );
   const [showSettings, setShowSettings] = useState<boolean>(false);
   const [showDiagnostics, setShowDiagnostics] = useState<boolean>(
@@ -467,12 +473,34 @@ export default function LiveExerciseTracker({
     }, FRAME_INTERVAL_MS);
   }, []);
 
-  const handleStartTracking = async (overrideSource?: CameraSource) => {
+  const openMobileIpModal = useCallback(() => {
+    setShowSettings(false);
+    setErrorMessage(null);
+    setVerifiedMobileStreamUrl(null);
+    activeMobileUrlRef.current = '';
+    setMobilePrompt(openMobileCameraPrompt());
+  }, []);
+
+  const handleCancelMobileIpModal = useCallback(() => {
+    setMobilePrompt((prev) => cancelMobileCameraPrompt(prev));
+  }, []);
+
+  const handleStartTracking = async (
+    overrideSource?: CameraSource,
+    verifiedMobileStreamOverride?: string
+  ) => {
     if (startingRef.current) return;
+    const selectedSource: CameraSource = overrideSource ?? cameraSource;
+
+    // Mobile Camera ALWAYS requires a freshly entered & tested IP from the modal
+    if (selectedSource === 'mobile' && !verifiedMobileStreamOverride) {
+      openMobileIpModal();
+      return;
+    }
+
     startingRef.current = true;
     audioRef.current?.unlock();
 
-    const selectedSource: CameraSource = overrideSource ?? cameraSource;
     setCameraSource(selectedSource);
     setShowSettings(false);
 
@@ -485,48 +513,12 @@ export default function LiveExerciseTracker({
     setLatestUpdate(null);
     setFramesSent(0);
 
-    // 0. If Mobile Camera (IP Webcam) is selected, test stream URL BEFORE starting CV session
-    let verifiedMobileUrl: string | null = null;
-    if (selectedSource === 'mobile') {
-      setStatus('testing_mobile_camera');
-      const normalized = normalizeMobileCameraStreamUrl(
-        mobileCameraUrl.trim() || resolveDefaultMobileCameraUrl()
-      );
-      setMobileCameraUrl(normalized);
-      try {
-        const testRes = await fetch('/api/cv/mobile-camera/test', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url: normalized }),
-        });
-        const testJson = (await testRes.json().catch(() => null)) as {
-          success?: boolean;
-          streamUrl?: string;
-          error?: string;
-        } | null;
-        if (!testRes.ok || !testJson?.success || !testJson?.streamUrl) {
-          startingRef.current = false;
-          setStatus('error');
-          setErrorMessage(
-            testJson?.error?.trim() ||
-              (isAr
-                ? `فشل اختبار اتصال كاميرا الهاتف (HTTP ${testRes.status}) على الرابط ${normalized}.`
-                : `Mobile Camera test failed (HTTP ${testRes.status}) for ${normalized}.`)
-          );
-          return;
-        }
-        verifiedMobileUrl = String(testJson.streamUrl);
-        setVerifiedMobileStreamUrl(verifiedMobileUrl);
-      } catch {
-        startingRef.current = false;
-        setStatus('error');
-        setErrorMessage(
-          isAr
-            ? 'تعذر فحص اتصال كاميرا الهاتف. تحقق من تشغيل الخادم المحلي وتطبيق IP Webcam.'
-            : 'Failed to test Mobile Camera connection. Check that the local server and IP Webcam are running.'
-        );
-        return;
-      }
+    const verifiedMobileUrl: string | null =
+      selectedSource === 'mobile' ? verifiedMobileStreamOverride ?? null : null;
+    if (verifiedMobileUrl) {
+      setVerifiedMobileStreamUrl(verifiedMobileUrl);
+    } else {
+      setVerifiedMobileStreamUrl(null);
     }
 
     setStatus('initializing');
@@ -702,10 +694,58 @@ export default function LiveExerciseTracker({
     };
   };
 
+  const handleConnectMobileCamera = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (mobilePrompt.isTesting) return;
+
+    setMobilePrompt((prev) => ({ ...prev, isTesting: true, error: null }));
+
+    const { nextState, connectedStreamUrl } = await submitMobileCameraPrompt(
+      mobilePrompt,
+      async (normalizedUrl) => {
+        const testRes = await fetch('/api/cv/mobile-camera/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: normalizedUrl }),
+        });
+        const testJson = (await testRes.json().catch(() => null)) as {
+          success?: boolean;
+          streamUrl?: string;
+          error?: string;
+        } | null;
+
+        if (!testRes.ok || !testJson?.success || !testJson?.streamUrl) {
+          return {
+            ok: false,
+            error:
+              testJson?.error?.trim() ||
+              (isAr
+                ? `فشل اختبار اتصال كاميرا الهاتف (HTTP ${testRes.status}) على الرابط ${normalizedUrl}.`
+                : `Unable to connect to Mobile Camera at ${normalizedUrl} (HTTP ${testRes.status}).`),
+          };
+        }
+
+        return {
+          ok: true,
+          streamUrl: String(testJson.streamUrl),
+        };
+      }
+    );
+
+    setMobilePrompt(nextState);
+    if (connectedStreamUrl) {
+      await handleStartTracking('mobile', connectedStreamUrl);
+    }
+  };
+
   useEffect(() => {
     if (autoStart && !autoStartedRef.current) {
       autoStartedRef.current = true;
-      void handleStartTracking(initialCameraSource);
+      if (initialCameraSource === 'mobile') {
+        openMobileIpModal();
+      } else {
+        void handleStartTracking(initialCameraSource);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoStart, initialCameraSource]);
@@ -713,6 +753,9 @@ export default function LiveExerciseTracker({
   const handleStopWithoutSaving = () => {
     finalizingRef.current = true;
     cleanupMediaAndSocket();
+    activeMobileUrlRef.current = '';
+    setVerifiedMobileStreamUrl(null);
+    setMobilePrompt((prev) => clearActiveMobileCameraSession(prev));
     setStatus('idle');
     setErrorMessage(null);
   };
@@ -903,27 +946,13 @@ export default function LiveExerciseTracker({
 
         {/* Optional Advanced Settings Drawer (Hidden by Default) */}
         {showSettings && !isTracking && !isBusy && (
-          <div className="px-5 py-3.5 bg-slate-950/70 border-b border-white/10 flex flex-col md:flex-row items-start md:items-center justify-between gap-3 text-xs">
-            <div className="flex-1 w-full flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-              <label className="font-semibold text-slate-300 shrink-0">
-                {isAr ? 'رابط IP Webcam:' : 'IP Webcam URL:'}
-              </label>
-              <input
-                type="url"
-                value={mobileCameraUrl}
-                onChange={(e) => setMobileCameraUrl(e.target.value)}
-                placeholder={resolveDefaultMobileCameraUrl()}
-                className="flex-1 px-3 py-1.5 rounded-xl border border-white/15 bg-slate-900 font-mono text-xs text-white"
-              />
-              <button
-                type="button"
-                onClick={() => setMobileCameraUrl(resolveDefaultMobileCameraUrl())}
-                className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 font-semibold"
-              >
-                {isAr ? 'الافتراضي' : 'Reset'}
-              </button>
+          <div className="px-5 py-3.5 bg-slate-950/70 border-b border-white/10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+            <div className="text-slate-400">
+              {isAr
+                ? 'سيُطلب إدخال عنوان IP كاميرا الهاتف في كل مرة تبدأ فيها جلسة كاميرا الهاتف.'
+                : 'Your phone camera IP is requested fresh each time you start a Mobile Camera session.'}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 shrink-0">
               <span className="text-slate-400 font-semibold">{isAr ? 'الجانب:' : 'Side:'}</span>
               {(['right', 'left'] as const).map((opt) => (
                 <button
@@ -1102,7 +1131,7 @@ export default function LiveExerciseTracker({
                   <>
                     <button
                       type="button"
-                      onClick={() => void handleStartTracking('mobile')}
+                      onClick={openMobileIpModal}
                       className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-raha-gold-600 to-amber-500 hover:from-raha-gold-500 hover:to-amber-400 text-slate-950 shadow-lg shadow-amber-500/20 transition-all"
                     >
                       <Smartphone className="w-4 h-4" />
@@ -1561,6 +1590,127 @@ export default function LiveExerciseTracker({
           </div>
         </div>
       </div>
+
+      {/* Mobile Camera IP Prompt Modal (Requested Fresh Every Time) */}
+      {mobilePrompt.isOpen && (
+        <div
+          className="fixed inset-0 z-[70] bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="connect-phone-camera-title"
+        >
+          <form
+            onSubmit={handleConnectMobileCamera}
+            className="w-full max-w-md rounded-3xl bg-slate-900/95 border border-white/15 shadow-2xl p-6 space-y-5 text-white"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-raha-gold-500 to-amber-600 flex items-center justify-center shadow-lg shadow-amber-500/20 shrink-0">
+                  <Smartphone className="w-5 h-5 text-slate-950" />
+                </div>
+                <div>
+                  <h3
+                    id="connect-phone-camera-title"
+                    className="text-base font-extrabold tracking-tight text-white"
+                  >
+                    {isAr ? 'ربط كاميرا الهاتف' : 'Connect Your Phone Camera'}
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    {isAr
+                      ? 'أدخل عنوان IP الظاهر في تطبيق IP Webcam على هاتفك.'
+                      : 'Enter the IP address displayed in your IP Webcam application.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={mobilePrompt.isTesting}
+                onClick={handleCancelMobileIpModal}
+                className="p-1.5 rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 text-slate-300 disabled:opacity-40 transition-colors"
+                aria-label={isAr ? 'إلغاء' : 'Cancel'}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <label
+                htmlFor="mobile-camera-ip-input"
+                className="block text-xs font-bold text-slate-300"
+              >
+                {isAr ? 'عنوان IP كاميرا الهاتف' : 'Phone Camera IP Address'}
+              </label>
+              <input
+                id="mobile-camera-ip-input"
+                type="text"
+                inputMode="url"
+                autoComplete="off"
+                spellCheck={false}
+                autoFocus
+                disabled={mobilePrompt.isTesting}
+                value={mobilePrompt.ipInput}
+                onChange={(e) =>
+                  setMobilePrompt((prev) => ({
+                    ...prev,
+                    ipInput: e.target.value,
+                    error: null,
+                  }))
+                }
+                placeholder={DEFAULT_MOBILE_CAMERA_HOST}
+                className="w-full px-4 py-3 rounded-2xl border border-white/15 bg-slate-950/90 font-mono text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-raha-gold-400 focus:ring-2 focus:ring-raha-gold-500/20 disabled:opacity-50"
+              />
+
+              {(() => {
+                const trimmed = mobilePrompt.ipInput.trim();
+                if (!trimmed) return null;
+                const preview = validateMobileCameraUrl(trimmed);
+                if (!preview.valid || !preview.normalizedUrl) return null;
+                return (
+                  <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[11px] font-mono text-emerald-200 break-all">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>{preview.normalizedUrl}</span>
+                  </div>
+                );
+              })()}
+            </div>
+
+            {mobilePrompt.error && (
+              <div className="flex items-start gap-2.5 p-3 rounded-2xl bg-red-500/15 border border-red-500/40 text-xs text-red-200">
+                <WifiOff className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span className="break-words">{mobilePrompt.error}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={mobilePrompt.isTesting}
+                onClick={handleCancelMobileIpModal}
+                className="px-4 py-2.5 rounded-xl text-xs font-bold border border-white/15 bg-white/5 hover:bg-white/10 text-slate-200 disabled:opacity-40 transition-colors"
+              >
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
+              <button
+                type="submit"
+                disabled={mobilePrompt.isTesting}
+                className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-raha-gold-600 to-amber-500 hover:from-raha-gold-500 hover:to-amber-400 text-slate-950 shadow-lg shadow-amber-500/20 disabled:opacity-60 transition-all"
+              >
+                {mobilePrompt.isTesting ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>{isAr ? 'جاري فحص الاتصال...' : 'Testing Camera...'}</span>
+                  </>
+                ) : (
+                  <>
+                    <Camera className="w-4 h-4" />
+                    <span>{isAr ? 'ربط الكاميرا' : 'Connect Camera'}</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

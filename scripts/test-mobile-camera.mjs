@@ -1,13 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   DEFAULT_MOBILE_CAMERA_BASE_URL,
+  DEFAULT_MOBILE_CAMERA_HOST,
   DEFAULT_MOBILE_CAMERA_STREAM_URL,
+  cancelMobileCameraPrompt,
+  clearActiveMobileCameraSession,
+  createInitialMobileCameraPromptState,
   deriveShotJpegUrl,
   extractFirstJpegFrame,
   normalizeMobileCameraStreamUrl,
+  openMobileCameraPrompt,
   resolveDefaultMobileCameraUrl,
+  submitMobileCameraPrompt,
   validateMobileCameraUrl,
 } from '../src/lib/rehabilitation/mobile-camera.ts';
 import {
@@ -16,35 +24,150 @@ import {
   probeMobileCameraStream,
 } from '../src/lib/rehabilitation/mobile-camera-http.ts';
 
-test('resolveDefaultMobileCameraUrl uses local demo default when env is unset and honors env override when set', () => {
-  assert.equal(DEFAULT_MOBILE_CAMERA_BASE_URL, 'http://192.168.137.168:8080');
-  assert.equal(DEFAULT_MOBILE_CAMERA_STREAM_URL, 'http://192.168.137.168:8080/video');
+test('default mobile camera IP is updated to 10.171.240.122:8080 and env override is honored', () => {
+  assert.equal(DEFAULT_MOBILE_CAMERA_HOST, '10.171.240.122:8080');
+  assert.equal(DEFAULT_MOBILE_CAMERA_BASE_URL, 'http://10.171.240.122:8080');
+  assert.equal(DEFAULT_MOBILE_CAMERA_STREAM_URL, 'http://10.171.240.122:8080/video');
   assert.equal(resolveDefaultMobileCameraUrl(''), DEFAULT_MOBILE_CAMERA_STREAM_URL);
   assert.equal(resolveDefaultMobileCameraUrl(null), DEFAULT_MOBILE_CAMERA_STREAM_URL);
-  assert.equal(resolveDefaultMobileCameraUrl('http://10.0.0.12:8080'), 'http://10.0.0.12:8080/video');
+  assert.equal(resolveDefaultMobileCameraUrl('10.0.0.12:8080'), 'http://10.0.0.12:8080/video');
   assert.equal(
     resolveDefaultMobileCameraUrl('http://10.0.0.12:8080/mjpeg'),
     'http://10.0.0.12:8080/mjpeg'
   );
 });
 
-test('validateMobileCameraUrl accepts http/https and rejects unsafe or malformed URLs', () => {
-  const ok = validateMobileCameraUrl('http://192.168.137.168:8080');
-  assert.equal(ok.valid, true);
-  assert.equal(ok.normalizedUrl, 'http://192.168.137.168:8080/video');
+test('validateMobileCameraUrl accepts bare IP:port, http:// prefix, and /video suffix, and rejects invalid inputs', () => {
+  // Valid IP with port
+  const bareWithPort = validateMobileCameraUrl('10.171.240.122:8080');
+  assert.equal(bareWithPort.valid, true);
+  assert.equal(bareWithPort.normalizedUrl, 'http://10.171.240.122:8080/video');
 
-  assert.equal(validateMobileCameraUrl('').valid, false);
-  assert.equal(validateMobileCameraUrl('not-a-url').valid, false);
-  assert.equal(validateMobileCameraUrl('file:///etc/passwd').valid, false);
-  assert.equal(validateMobileCameraUrl('javascript:alert(1)').valid, false);
+  // IP with http:// prefix
+  const withHttp = validateMobileCameraUrl('http://10.171.240.122:8080');
+  assert.equal(withHttp.valid, true);
+  assert.equal(withHttp.normalizedUrl, 'http://10.171.240.122:8080/video');
+
+  // IP with /video suffix (with and without http://)
+  const bareWithVideo = validateMobileCameraUrl('10.171.240.122:8080/video');
+  assert.equal(bareWithVideo.valid, true);
+  assert.equal(bareWithVideo.normalizedUrl, 'http://10.171.240.122:8080/video');
+
+  const fullUrl = validateMobileCameraUrl('http://10.171.240.122:8080/video');
+  assert.equal(fullUrl.valid, true);
+  assert.equal(fullUrl.normalizedUrl, 'http://10.171.240.122:8080/video');
+
+  // Invalid inputs must fail validation with clear error (never silently fall back)
+  for (const invalid of [
+    '',
+    '   ',
+    'not-a-url',
+    '999.171.240.122:8080',
+    '10.171.240.122:99999',
+    '10.171.240.122 8080',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+  ]) {
+    const res = validateMobileCameraUrl(invalid);
+    assert.equal(res.valid, false, `Expected "${invalid}" to be rejected`);
+    assert.ok(res.error);
+  }
+});
+
+test('IP modal flow: open, invalid IP, cancel, failed connection + retry, successful connection, and fresh prompt on new session', async () => {
+  // 1. Initial closed state
+  const init = createInitialMobileCameraPromptState();
+  assert.equal(init.isOpen, false);
+  assert.equal(init.ipInput, '');
+  assert.equal(init.activeSessionStreamUrl, null);
+
+  // 2. Opening IP modal clears input and error
+  let state = openMobileCameraPrompt();
+  assert.equal(state.isOpen, true);
+  assert.equal(state.ipInput, '');
+  assert.equal(state.error, null);
+
+  // 3. Invalid IP shows validation error without calling backend test
+  let backendCalls = 0;
+  const invalidSubmit = await submitMobileCameraPrompt(
+    { ...state, ipInput: 'not-an-ip' },
+    async () => {
+      backendCalls += 1;
+      return { ok: true, streamUrl: 'http://should-not-run/video' };
+    }
+  );
+  assert.equal(backendCalls, 0);
+  assert.equal(invalidSubmit.connectedStreamUrl, null);
+  assert.equal(invalidSubmit.nextState.isOpen, true);
+  assert.ok(invalidSubmit.nextState.error);
+
+  // 4. Cancel closes modal and clears input/error
+  const cancelled = cancelMobileCameraPrompt(invalidSubmit.nextState);
+  assert.equal(cancelled.isOpen, false);
+  assert.equal(cancelled.ipInput, '');
+  assert.equal(cancelled.error, null);
+  assert.equal(cancelled.activeSessionStreamUrl, null);
+
+  // 5. Re-open modal -> failed connection keeps modal open with actual error so user can retry
+  state = openMobileCameraPrompt();
+  const failedAttempt = await submitMobileCameraPrompt(
+    { ...state, ipInput: '10.171.240.99:8080' },
+    async (url) => {
+      backendCalls += 1;
+      assert.equal(url, 'http://10.171.240.99:8080/video');
+      return { ok: false, error: 'ECONNREFUSED on 10.171.240.99:8080' };
+    }
+  );
+  assert.equal(backendCalls, 1);
+  assert.equal(failedAttempt.connectedStreamUrl, null);
+  assert.equal(failedAttempt.nextState.isOpen, true);
+  assert.match(failedAttempt.nextState.error || '', /ECONNREFUSED/);
+
+  // 6. Retry with corrected IP -> succeeds, closes modal, sets temporary activeSessionStreamUrl
+  const successAttempt = await submitMobileCameraPrompt(
+    { ...failedAttempt.nextState, ipInput: '10.171.240.122:8080' },
+    async (url) => {
+      backendCalls += 1;
+      assert.equal(url, 'http://10.171.240.122:8080/video');
+      return { ok: true, streamUrl: url };
+    }
+  );
+  assert.equal(backendCalls, 2);
+  assert.equal(successAttempt.connectedStreamUrl, 'http://10.171.240.122:8080/video');
+  assert.equal(successAttempt.nextState.isOpen, false);
+  assert.equal(successAttempt.nextState.activeSessionStreamUrl, 'http://10.171.240.122:8080/video');
+
+  // 7. Starting a new session clears temporary URL and asks for IP again (never silently reuses old IP)
+  const ended = clearActiveMobileCameraSession(successAttempt.nextState);
+  assert.equal(ended.activeSessionStreamUrl, null);
+  const nextSessionPrompt = openMobileCameraPrompt();
+  assert.equal(nextSessionPrompt.isOpen, true);
+  assert.equal(nextSessionPrompt.ipInput, '');
+  assert.equal(nextSessionPrompt.activeSessionStreamUrl, null);
+});
+
+test('entered mobile camera IP is never persisted to localStorage, sessionStorage, or cookies', () => {
+  const mobileCameraSrc = fs.readFileSync(
+    path.resolve('src/lib/rehabilitation/mobile-camera.ts'),
+    'utf8'
+  );
+  const trackerSrc = fs.readFileSync(
+    path.resolve('src/components/LiveExerciseTracker.tsx'),
+    'utf8'
+  );
+  for (const src of [mobileCameraSrc, trackerSrc]) {
+    assert.doesNotMatch(src, /localStorage/);
+    assert.doesNotMatch(src, /sessionStorage/);
+    assert.doesNotMatch(src, /document\.cookie/);
+  }
 });
 
 test('deriveShotJpegUrl and extractFirstJpegFrame handle Android IP Webcam and MJPEG streams', () => {
   assert.equal(
-    deriveShotJpegUrl(normalizeMobileCameraStreamUrl('http://192.168.137.168:8080')),
-    'http://192.168.137.168:8080/shot.jpg'
+    deriveShotJpegUrl(normalizeMobileCameraStreamUrl('10.171.240.122:8080')),
+    'http://10.171.240.122:8080/shot.jpg'
   );
-  assert.equal(deriveShotJpegUrl('http://192.168.137.168:8080/custom-feed'), null);
+  assert.equal(deriveShotJpegUrl('http://10.171.240.122:8080/custom-feed'), null);
 
   const mjpeg = Buffer.concat([
     Buffer.from('--frame\r\nContent-Type: image/jpeg\r\n\r\n'),
@@ -58,8 +181,8 @@ test('deriveShotJpegUrl and extractFirstJpegFrame handle Android IP Webcam and M
 });
 
 test('isPrivateLanHost identifies LAN/localhost hosts vs public domains', () => {
+  assert.equal(isPrivateLanHost('10.171.240.122'), true);
   assert.equal(isPrivateLanHost('192.168.137.168'), true);
-  assert.equal(isPrivateLanHost('10.0.0.5'), true);
   assert.equal(isPrivateLanHost('172.20.10.2'), true);
   assert.equal(isPrivateLanHost('127.0.0.1'), true);
   assert.equal(isPrivateLanHost('localhost'), true);
@@ -69,7 +192,6 @@ test('isPrivateLanHost identifies LAN/localhost hosts vs public domains', () => 
 test('probeMobileCameraStream and fetchMobileCameraJpeg succeed against live infinite MJPEG stream and report exact ECONNREFUSED on closed port', async () => {
   const sampleJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0x33, 0xff, 0xd9]);
 
-  // Start a local mock MJPEG server (where /shot.jpg is 404 to test pure /video MJPEG extraction)
   const server = http.createServer((req, res) => {
     if (req.url === '/video') {
       res.writeHead(200, {
@@ -79,7 +201,6 @@ test('probeMobileCameraStream and fetchMobileCameraJpeg succeed against live inf
       res.write('--frame\r\nContent-Type: image/jpeg\r\n\r\n');
       res.write(sampleJpeg);
       res.write('\r\n');
-      // Intentionally keep stream open (infinite MJPEG) until client disconnects
       return;
     }
     res.writeHead(404);
@@ -103,7 +224,6 @@ test('probeMobileCameraStream and fetchMobileCameraJpeg succeed against live inf
     server.close();
   }
 
-  // Closed port must return exact ECONNREFUSED diagnostic (not swallow error)
   const closedProbe = await probeMobileCameraStream(`http://127.0.0.1:${port}/video`, 2000);
   assert.equal(closedProbe.ok, false);
   assert.ok(closedProbe.errorCode);
