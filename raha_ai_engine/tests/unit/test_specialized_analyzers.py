@@ -388,3 +388,98 @@ def test_all_four_exercises_emit_landmarks_skeleton_and_angles_through_session_e
         final_msg = ws.receive_json()
         assert final_msg["type"] == "session_summary"
         assert final_msg["summary"]["exercise_id"] == "ELBOW_EXTENSION"
+
+
+def test_live_websocket_with_unknown_mediapipe_camera_view_transitions_all_phases_and_counts_rep() -> None:
+    """Reproduces the exact live webcam bug (detector returns CameraView.UNKNOWN & token has UNKNOWN)
+    and verifies Wall Push-Ups transitions START -> MOVING -> PEAK -> RETURN -> COMPLETED over WebSocket."""
+    import time
+    import cv2
+    import numpy as np
+    from fastapi.testclient import TestClient
+    from raha_ai_engine.schemas.movement import CameraView
+    from raha_ai_engine.server.cv_api import SessionTokenClaims, create_app, sign_session_token
+
+    # Sequence of elbow angles representing a full realistic Wall Push-Up at 6 FPS (alpha=0.35 EMA)
+    angle_sequence = [
+        172.0, 170.0,            # START
+        140.0, 115.0,            # MOVING
+        92.0, 90.0, 90.0, 92.0,  # PEAK (enough frames for EMA alpha=0.35 to cross <= 110 & 2-frame confirm)
+        125.0, 145.0,            # RETURN
+        172.0, 175.0, 175.0,     # COMPLETED (> 155)
+    ]
+
+    class _UnknownViewSequenceDetector:
+        """Mimics real MediaPipePoseDetector which ALWAYS returns estimated_camera_view=UNKNOWN."""
+
+        def __init__(self) -> None:
+            self.idx = 0
+
+        def process_frame(self, frame, *, frame_index=0, timestamp_sec=0.0, color_space="BGR"):
+            deg = angle_sequence[min(self.idx, len(angle_sequence) - 1)]
+            self.idx += 1
+            rad = math.radians(180.0 - deg)
+            wx = 0.5 + 0.2 * math.cos(rad)
+            wy = 0.5 - 0.2 * math.sin(rad)
+            lms = {
+                "right_shoulder": _pt("right_shoulder", 0.3, 0.5, 0.95),
+                "right_elbow": _pt("right_elbow", 0.5, 0.5, 0.95),
+                "right_wrist": _pt("right_wrist", wx, wy, 0.95),
+                "right_hip": _pt("right_hip", 0.2, 0.5, 0.95),
+                "right_ankle": _pt("right_ankle", 0.1, 0.5, 0.95),
+            }
+            # Note: build_pose_frame_result sets estimated_camera_view=CameraView.UNKNOWN (exact MediaPipe behavior!)
+            return build_pose_frame_result(lms, frame_index=frame_index, timestamp_sec=timestamp_sec, min_visibility=0.5)
+
+        def close(self) -> None:
+            pass
+
+    secret = "live-unknown-camera-view-transition-secret-32"
+    app = create_app(signing_secret=secret, pose_detector_factory=_UnknownViewSequenceDetector)
+    client = TestClient(app)
+    now = int(time.time())
+    token = sign_session_token(
+        SessionTokenClaims(
+            session_id="ws-live-trans-1",
+            patient_id="pat-live",
+            booking_id="bk-live",
+            prescription_id="rx-live",
+            exercise_id="wall_push_ups",
+            iat=now - 5,
+            exp=now + 300,
+            camera_view=CameraView.UNKNOWN,
+            target_fps=6.0,
+        ),
+        secret,
+    )
+    dummy = np.zeros((48, 64, 3), dtype=np.uint8)
+    ok, encoded = cv2.imencode(".jpg", dummy)
+    assert ok
+    jpeg_bytes = encoded.tobytes()
+
+    phases_seen: list[str] = []
+    final_reps = 0
+
+    with client.websocket_connect(f"/ws/cv/session?token={token}") as ws:
+        assert ws.receive_json()["type"] == "session_started"
+        for _ in angle_sequence:
+            ws.send_bytes(jpeg_bytes)
+            msg = ws.receive_json()
+            assert msg["type"] == "frame_update"
+            u = msg["update"]
+            assert u["camera_view_supported"] is True
+            assert u["diagnostics"]["analyzer_status"] == "active"
+            phases_seen.append(u["specialized_phase"])
+            final_reps = u["valid_repetitions"]
+
+        ws.send_json({"type": "finalize"})
+        summary_msg = ws.receive_json()
+        assert summary_msg["type"] == "session_summary"
+        assert summary_msg["summary"]["repetition_summary"]["valid_repetitions"] == 1
+
+    assert "START" in phases_seen
+    assert "MOVING" in phases_seen
+    assert "PEAK" in phases_seen
+    assert "RETURN" in phases_seen
+    assert "COMPLETED" in phases_seen
+    assert final_reps == 1

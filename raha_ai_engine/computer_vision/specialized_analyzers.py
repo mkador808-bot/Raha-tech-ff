@@ -136,6 +136,9 @@ class SpecializedFrameOutput:
     feedback_messages: list[str] = field(default_factory=list)
     has_technique_warning: bool = False
     overlay_landmarks: dict[str, dict[str, float]] = field(default_factory=dict)
+    selected_side: str = "bilateral"
+    last_transition_reason: str | None = None
+    rejection_reason: str | None = None
 
 
 def extract_overlay_landmarks(
@@ -192,6 +195,8 @@ class BaseSpecializedAnalyzer:
         self._prev_primary_angle: float | None = None
         self._all_warning_codes: list[str] = []
         self._last_form_score: float = 100.0
+        self._last_transition_reason: str = "Initialized in START"
+        self._last_rejection_reason: str | None = None
 
     def _lm_reliable(self, landmarks: dict[str, LandmarkPoint], name: str) -> LandmarkPoint | None:
         lm = landmarks.get(name)
@@ -203,13 +208,22 @@ class BaseSpecializedAnalyzer:
             return None
         return lm
 
-    def _handle_dropout(self, ts: float, overlay: dict[str, dict[str, float]], conf: float, target_ranges: dict[str, dict[str, float]]) -> SpecializedFrameOutput:
+    def _handle_dropout(
+        self,
+        ts: float,
+        overlay: dict[str, dict[str, float]],
+        conf: float,
+        target_ranges: dict[str, dict[str, float]],
+        reason: str = "Key landmarks below visibility threshold",
+    ) -> SpecializedFrameOutput:
         if self._last_valid_ts is not None and (ts - self._last_valid_ts) > DEFAULT_DROPOUT_RESET_SEC:
             self._phase = "START"
             self._peak_reached = False
             self._peak_confirm_count = 0
             self._rep_start_ts = None
             self._smoother.reset()
+            self._last_transition_reason = f"Reset to START after >{DEFAULT_DROPOUT_RESET_SEC}s landmark dropout"
+        self._last_rejection_reason = reason
         return SpecializedFrameOutput(
             phase=self._phase,
             is_frame_valid=False,
@@ -232,6 +246,9 @@ class BaseSpecializedAnalyzer:
             feedback_messages=["Step fully into frame so all required joints are visible."],
             has_technique_warning=False,  # Low-confidence is never a confirmed movement error
             overlay_landmarks=overlay,
+            selected_side=getattr(self, "_selected_arm", getattr(self, "_active_leg", "bilateral")) or "bilateral",
+            last_transition_reason=self._last_transition_reason,
+            rejection_reason=reason,
         )
 
     def _record_smoothness(self, primary_angle: float | None) -> None:
@@ -507,6 +524,9 @@ class WallPushupsAnalyzer(BaseSpecializedAnalyzer):
             feedback_messages=feedback,
             has_technique_warning=len(warnings) > 0,
             overlay_landmarks=overlay,
+            selected_side=side,
+            last_transition_reason=f"phase={self._phase} (elbow={elbow:.1f}°)",
+            rejection_reason=warnings[0].message if warnings else None,
         )
 
 
@@ -757,6 +777,9 @@ class ShoulderAbductionAnalyzer(BaseSpecializedAnalyzer):
             feedback_messages=feedback,
             has_technique_warning=len(warnings) > 0,
             overlay_landmarks=overlay,
+            selected_side="bilateral",
+            last_transition_reason=f"phase={self._phase} (L={l_shoulder:.1f}°, R={r_shoulder:.1f}°)",
+            rejection_reason=warnings[0].message if warnings else None,
         )
 
 
@@ -982,6 +1005,9 @@ class StandingMarchAnalyzer(BaseSpecializedAnalyzer):
             feedback_messages=feedback,
             has_technique_warning=len(warnings) > 0,
             overlay_landmarks=overlay,
+            selected_side=self._active_leg or "bilateral",
+            last_transition_reason=f"phase={self._phase} (L_hip={l_hip:.1f}°, R_hip={r_hip:.1f}°)",
+            rejection_reason=warnings[0].message if warnings else None,
         )
 
 
@@ -1232,6 +1258,9 @@ class ElbowExtensionAnalyzer(BaseSpecializedAnalyzer):
             feedback_messages=feedback,
             has_technique_warning=len(warnings) > 0,
             overlay_landmarks=overlay,
+            selected_side=arm,
+            last_transition_reason=f"phase={self._phase} (elbow={elbow:.1f}°, sh_elev={sh_elev:.1f}°)",
+            rejection_reason=warnings[0].message if warnings else None,
         )
 
 

@@ -105,6 +105,7 @@ class SessionFrameUpdate(BaseContract):
     has_technique_warning: bool = False
     overlay_landmarks: dict[str, dict[str, float]] = Field(default_factory=dict)
     camera_positioning_instructions: str | None = None
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
 
 
 class ExerciseSessionSummary(BaseContract):
@@ -351,6 +352,15 @@ class ExerciseSessionEngine:
             )
 
         resolved_view = self._resolve_camera_view(pose_res)
+        # If neither session nor pose detector classified the view (UNKNOWN),
+        # fall back to the exercise's primary configured view for specialized analyzers
+        # so real MediaPipe frames are not silently dropped.
+        if (
+            resolved_view == CameraView.UNKNOWN
+            and self._specialized_analyzer is not None
+            and self._config.required_camera_views
+        ):
+            resolved_view = self._config.required_camera_views[0]
         if pose_res.estimated_camera_view == CameraView.UNKNOWN and resolved_view != CameraView.UNKNOWN:
             pose_res = pose_res.model_copy(update={"estimated_camera_view": resolved_view})
 
@@ -391,6 +401,14 @@ class ExerciseSessionEngine:
                 tracking_confidence=round(float(pose_res.overall_confidence), 3),
                 overlay_landmarks=extract_overlay_landmarks(pose_res.landmarks),
                 camera_positioning_instructions=self._config.camera_positioning_instructions,
+                diagnostics={
+                    "exercise_id": self._config.exercise_id,
+                    "analyzer_status": "blocked_unsupported_camera_view",
+                    "selected_side": self._side,
+                    "camera_view": resolved_view.value,
+                    "camera_view_supported": False,
+                    "rejection_reason": f"Camera view '{resolved_view.value}' not in {[v.value for v in self._config.required_camera_views]}",
+                },
             )
 
         # 2. Primary joint angle calculation (2D estimate)
@@ -454,6 +472,17 @@ class ExerciseSessionEngine:
                 has_technique_warning=spec.has_technique_warning,
                 overlay_landmarks=spec.overlay_landmarks,
                 camera_positioning_instructions=self._config.camera_positioning_instructions,
+                diagnostics={
+                    "exercise_id": self._config.exercise_id,
+                    "analyzer_status": "active" if spec.is_frame_valid else "waiting_for_visible_landmarks",
+                    "selected_side": spec.selected_side,
+                    "camera_view": resolved_view.value,
+                    "camera_view_supported": True,
+                    "phase": spec.phase,
+                    "landmark_confidence": spec.tracking_confidence,
+                    "last_transition_reason": spec.last_transition_reason,
+                    "rejection_reason": spec.rejection_reason,
+                },
             )
 
         return SessionFrameUpdate(

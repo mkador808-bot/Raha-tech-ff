@@ -109,6 +109,15 @@ export async function POST(request: NextRequest) {
     const expSec = nowSec + DEFAULT_CV_TOKEN_TTL_SEC;
     const sessionId = `cv-${crypto.randomUUID()}`;
     const targetFps = 6;
+    const exLower = authz.resolvedExerciseId.toLowerCase();
+    const defaultCameraView =
+      exLower === 'wall_push_ups' || exLower === 'wall_pushups'
+        ? 'side_right'
+        : exLower === 'shoulder_abduction' ||
+            exLower === 'standing_march' ||
+            exLower === 'elbow_extension'
+          ? 'front'
+          : 'unknown';
 
     let token: string;
     try {
@@ -121,7 +130,7 @@ export async function POST(request: NextRequest) {
         iat: nowSec,
         exp: expSec,
         side: requestedSide,
-        camera_view: 'unknown',
+        camera_view: defaultCameraView,
         target_fps: targetFps,
         clinician_target_rom: authz.prescription.target_rom_angle ?? null,
       });

@@ -324,16 +324,38 @@ def create_app(
         exercise_cfg = ex_registry.get(claims.exercise_id)
         detector = pose_detector_factory() if pose_detector_factory is not None else None
         side: JointSide = claims.side
+        # MediaPipePoseDetector does not classify camera_view (returns UNKNOWN);
+        # default UNKNOWN to the exercise's primary configured camera view so live
+        # webcam sessions are never silently blocked by _is_camera_view_supported.
+        resolved_camera_view = (
+            claims.camera_view
+            if claims.camera_view != CameraView.UNKNOWN
+            else (
+                exercise_cfg.required_camera_views[0]
+                if exercise_cfg.required_camera_views
+                else CameraView.FRONT
+            )
+        )
         engine = ExerciseSessionEngine(
             exercise_cfg,
             session_id=claims.session_id,
             patient_id=claims.patient_id,
             side=side,
-            camera_view=claims.camera_view,
+            camera_view=resolved_camera_view,
             target_fps=claims.target_fps,
             clinician_target_rom=claims.clinician_target_rom,
             pose_detector=detector,
         )
+        logger.info(
+            "Started CV session %s | exercise=%s | camera_view=%s | side=%s | target_fps=%s",
+            claims.session_id,
+            exercise_cfg.exercise_id,
+            resolved_camera_view.value,
+            side,
+            claims.target_fps,
+        )
+        last_logged_phase: str | None = None
+        last_logged_reps: int = 0
 
         app.state.active_sessions[claims.session_id] = engine
         await websocket.accept()
@@ -375,6 +397,26 @@ def create_app(
                     try:
                         frame = decode_jpeg_bytes(raw_bytes, max_frame_bytes=frame_limit)
                         update = engine.process_frame(frame, color_space="BGR")
+                        cur_phase = update.specialized_phase or update.phase.value
+                        if (
+                            cur_phase != last_logged_phase
+                            or update.valid_repetitions != last_logged_reps
+                            or update.frame_index % 30 == 0
+                        ):
+                            logger.info(
+                                "CV frame #%d | ex=%s | view_ok=%s | pose=%s | phase=%s | reps=%d/%d | angles=%s | diag=%s",
+                                update.frame_index,
+                                update.exercise_id,
+                                update.camera_view_supported,
+                                update.pose_detected,
+                                cur_phase,
+                                update.valid_repetitions,
+                                update.invalid_repetitions,
+                                update.joint_angles,
+                                update.diagnostics,
+                            )
+                            last_logged_phase = cur_phase
+                            last_logged_reps = update.valid_repetitions
                         await websocket.send_json(
                             {
                                 "type": "frame_update",

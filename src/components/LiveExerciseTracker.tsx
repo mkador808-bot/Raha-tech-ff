@@ -75,6 +75,17 @@ interface SessionFrameUpdate {
   has_technique_warning?: boolean;
   overlay_landmarks?: Record<string, OverlayLandmark>;
   camera_positioning_instructions?: string | null;
+  diagnostics?: {
+    exercise_id?: string;
+    analyzer_status?: string;
+    selected_side?: string;
+    camera_view?: string;
+    camera_view_supported?: boolean;
+    phase?: string;
+    landmark_confidence?: number;
+    last_transition_reason?: string | null;
+    rejection_reason?: string | null;
+  };
 }
 
 interface ExerciseSessionSummary {
@@ -211,6 +222,9 @@ export default function LiveExerciseTracker({
     resolveDefaultMobileCameraUrl()
   );
   const [showSettings, setShowSettings] = useState<boolean>(false);
+  const [showDiagnostics, setShowDiagnostics] = useState<boolean>(
+    process.env.NODE_ENV === 'development'
+  );
   const [muted, setMuted] = useState<boolean>(false);
   const [verifiedMobileStreamUrl, setVerifiedMobileStreamUrl] = useState<string | null>(null);
 
@@ -836,6 +850,21 @@ export default function LiveExerciseTracker({
               </button>
             )}
 
+            {process.env.NODE_ENV === 'development' && (
+              <button
+                type="button"
+                onClick={() => setShowDiagnostics((v) => !v)}
+                className={`px-2.5 py-2 rounded-xl border text-[11px] font-mono font-bold transition-colors ${
+                  showDiagnostics
+                    ? 'border-sky-400 bg-sky-500/20 text-sky-300'
+                    : 'border-white/15 bg-white/5 hover:bg-white/10 text-slate-300'
+                }`}
+                title="Toggle Live CV Diagnostics (Development Only)"
+              >
+                DEV
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleCloseModal}
@@ -1136,6 +1165,65 @@ export default function LiveExerciseTracker({
                     {isAr ? activeGuide.stepsAr.start : activeGuide.stepsEn.start}
                   </p>
                 </div>
+              </div>
+            )}
+
+            {/* Development-Only Live CV Diagnostics Panel */}
+            {process.env.NODE_ENV === 'development' && showDiagnostics && (
+              <div className="p-3 rounded-2xl bg-slate-950/90 border border-sky-500/40 font-mono text-[11px] text-slate-300 space-y-1">
+                <div className="text-sky-400 font-bold uppercase tracking-wider">
+                  Live CV Diagnostics (Dev Only)
+                </div>
+                <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
+                  <div>
+                    <span className="text-slate-500">exercise_id:</span>{' '}
+                    {latestUpdate?.diagnostics?.exercise_id || latestUpdate?.exercise_id || exercise.canonicalExerciseId || '--'}
+                  </div>
+                  <div>
+                    <span className="text-slate-500">side:</span>{' '}
+                    {latestUpdate?.diagnostics?.selected_side || side}
+                  </div>
+                  <div>
+                    <span className="text-slate-500">phase:</span>{' '}
+                    <span className="text-amber-300 font-bold">{currentPhase}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">status:</span>{' '}
+                    {latestUpdate?.diagnostics?.analyzer_status || (isTracking ? 'waiting' : status)}
+                  </div>
+                  <div>
+                    <span className="text-slate-500">confidence:</span>{' '}
+                    {confidencePct}%
+                  </div>
+                  <div>
+                    <span className="text-slate-500">reps:</span>{' '}
+                    {validReps} valid / {invalidReps} invalid
+                  </div>
+                </div>
+                <div>
+                  <span className="text-slate-500">angles:</span>{' '}
+                  {Object.keys(jointAngles).length > 0
+                    ? Object.entries(jointAngles)
+                        .map(([k, v]) => `${k}=${v.toFixed(1)}°`)
+                        .join(', ')
+                    : 'none'}
+                </div>
+                {latestUpdate?.diagnostics?.last_transition_reason && (
+                  <div>
+                    <span className="text-slate-500">transition:</span>{' '}
+                    <span className="text-emerald-300">
+                      {latestUpdate.diagnostics.last_transition_reason}
+                    </span>
+                  </div>
+                )}
+                {latestUpdate?.diagnostics?.rejection_reason && (
+                  <div>
+                    <span className="text-slate-500">rejected:</span>{' '}
+                    <span className="text-red-300">
+                      {latestUpdate.diagnostics.rejection_reason}
+                    </span>
+                  </div>
+                )}
               </div>
             )}
 
