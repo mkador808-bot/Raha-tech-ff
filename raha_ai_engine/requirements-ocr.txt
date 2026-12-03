@@ -1,0 +1,32 @@
+# =============================================================================
+# Raha Tech AI Engine — Isolated OCR Environment Dependencies (.venv-ocr)
+# Target Environment: Windows 64-bit, Python 3.12 (3.11–3.12 supported)
+#
+# Architecture Decision (Option A — Separate OCR Environment):
+#   - EasyOCR 1.7.2 declares `opencv-python-headless`, which conflicts with
+#     MediaPipe's `opencv-contrib-python` if installed in the same venv.
+#   - Install this file ONLY into the dedicated `.venv-ocr` virtual environment.
+#   - The main AI Engine (.venv) communicates with this environment via the
+#     subprocess JSON worker (`raha_ai_engine.medical_ocr.ocr_worker`).
+#   - Both `.venv` and `.venv-ocr` pass `pip check` independently.
+# =============================================================================
+
+# --- Core Contracts & Configuration ---
+pydantic==2.9.2
+pydantic-settings==2.6.1
+python-dotenv==1.0.1
+PyYAML==6.0.2
+
+# --- Image & PDF Processing ---
+numpy==1.26.4
+scipy==1.14.1
+Pillow==10.4.0
+pypdf==5.1.0
+PyMuPDF==1.26.7
+
+# --- OCR Engine & Native Headless OpenCV ---
+opencv-python-headless==4.10.0.84
+easyocr==1.7.2
+
+# --- Testing ---
+pytest==8.3.3

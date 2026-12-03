@@ -1,0 +1,48 @@
+# =============================================================================
+# Raha Tech AI Engine — Main Environment Dependencies (.venv)
+# Target Environment: Windows 64-bit, Python 3.12 (3.11–3.12 supported)
+#
+# Architecture Decision (Option A — Separate OCR Environment):
+#   - This main environment (.venv) owns Core, Computer Vision (MediaPipe +
+#     opencv-contrib-python), RAG, LLM orchestration, and Testing.
+#   - EasyOCR and opencv-python-headless are intentionally EXCLUDED from this
+#     file and managed in a dedicated `.venv-ocr` environment via
+#     `requirements-ocr.txt`.
+#   - This guarantees zero `cv2` namespace overwrites and a clean `pip check`
+#     in both `.venv` and `.venv-ocr`.
+# =============================================================================
+
+# --- Core & Data Science ---
+pydantic==2.9.2
+pydantic-settings==2.6.1
+python-dotenv==1.0.1
+PyYAML==6.0.2
+# NumPy 1.x (<2.0) is required for binary compatibility with mediapipe==0.10.14
+numpy==1.26.4
+scipy==1.14.1
+pandas==2.2.3
+Pillow==10.4.0
+
+# --- Document Processing & PDF Reports ---
+pypdf==5.1.0
+python-docx==1.1.2
+reportlab==4.2.5
+
+# --- Computer Vision ---
+# Required by mediapipe==0.10.14 (includes cv2 + contrib + Windows HighGUI/webcam)
+opencv-contrib-python==4.10.0.84
+mediapipe==0.10.14
+
+# --- RAG & Embeddings ---
+chromadb==0.5.20
+sentence-transformers==3.2.1
+
+# --- LLM & Agent Orchestration ---
+openai==1.54.3
+google-genai==0.4.0
+langgraph==0.2.45
+langchain-core==0.3.15
+
+# --- Development & Testing ---
+pytest==8.3.3
+pytest-cov==6.0.0
