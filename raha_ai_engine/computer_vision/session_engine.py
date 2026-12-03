@@ -42,6 +42,11 @@ from raha_ai_engine.computer_vision.movement_quality import (
 )
 from raha_ai_engine.computer_vision.repetition_counter import RepetitionCounter
 from raha_ai_engine.computer_vision.smoother import CausalEMASmoother
+from raha_ai_engine.computer_vision.specialized_analyzers import (
+    BaseSpecializedAnalyzer,
+    create_specialized_analyzer,
+    extract_overlay_landmarks,
+)
 from raha_ai_engine.config.logging_config import get_logger
 from raha_ai_engine.schemas.common import (
     BaseContract,
@@ -87,6 +92,20 @@ class SessionFrameUpdate(BaseContract):
     warnings: list[WarningItem] = Field(default_factory=list)
     provenance: DataProvenance = Field(default=DataProvenance.ESTIMATED_2D_CV)
 
+    # Advanced biomechanical & skeleton overlay telemetry (optional, backward-compatible)
+    specialized_phase: str | None = None
+    joint_angles: dict[str, float] = Field(default_factory=dict)
+    target_ranges: dict[str, dict[str, float]] = Field(default_factory=dict)
+    form_score: float | None = None
+    form_breakdown: dict[str, float] = Field(default_factory=dict)
+    feedback_messages: list[str] = Field(default_factory=list)
+    left_repetitions: int | None = None
+    right_repetitions: int | None = None
+    tracking_confidence: float = 0.0
+    has_technique_warning: bool = False
+    overlay_landmarks: dict[str, dict[str, float]] = Field(default_factory=dict)
+    camera_positioning_instructions: str | None = None
+
 
 class ExerciseSessionSummary(BaseContract):
     """Final structured session report produced when an exercise session completes."""
@@ -113,6 +132,11 @@ class ExerciseSessionSummary(BaseContract):
     repetition_summary: RepetitionSummary
     movement_quality: MovementQualityReport
     warnings: list[WarningItem] = Field(default_factory=list)
+    form_score: float | None = None
+    form_breakdown: dict[str, float] = Field(default_factory=dict)
+    left_repetitions: int | None = None
+    right_repetitions: int | None = None
+    improvement_suggestions: list[str] = Field(default_factory=list)
     provenance: DataProvenance = Field(default=DataProvenance.ESTIMATED_2D_CV)
     review_status: ReviewStatus = ReviewStatus.DRAFT_PENDING_CLINICIAN_REVIEW
     disclaimer: str = CLINICAL_DISCLAIMER
@@ -178,6 +202,11 @@ class ExerciseSessionEngine:
             side=self._side,
             angle_calculator=self._angle_calculator,
         )
+        self._specialized_analyzer: BaseSpecializedAnalyzer | None = create_specialized_analyzer(
+            self._config.exercise_id,
+            clinician_target_rom=clinician_target_rom,
+        )
+        self._last_specialized_out = None
 
         # Primary joint lookup
         primary_rule = next(
@@ -382,6 +411,48 @@ class ExerciseSessionEngine:
         if phase_update.is_frame_valid:
             self._valid_frames += 1
 
+        overlay_landmarks = extract_overlay_landmarks(pose_res.landmarks)
+
+        # Dedicated biomechanical analyzer for the 3 core exercises
+        if self._specialized_analyzer is not None:
+            spec = self._specialized_analyzer.process_pose_frame(
+                pose_res,
+                image_width=image_width,
+                image_height=image_height,
+            )
+            self._last_specialized_out = spec
+            combined_warnings = [*frame_warnings, *spec.warnings]
+            return SessionFrameUpdate(
+                session_id=self._session_id,
+                exercise_id=self._config.exercise_id,
+                frame_index=frame_idx,
+                timestamp_sec=ts,
+                pose_detected=pose_res.detected,
+                is_frame_valid=spec.is_frame_valid,
+                camera_view=resolved_view,
+                camera_view_supported=True,
+                phase=phase_update.phase,
+                primary_joint_angle=primary_angle,
+                valid_repetitions=spec.valid_repetitions,
+                invalid_repetitions=spec.invalid_repetitions,
+                interrupted_attempts=phase_update.interrupted_attempts,
+                hold_duration_sec=phase_update.hold_duration_sec,
+                rep_completed_this_frame=spec.rep_completed_this_frame,
+                warnings=combined_warnings,
+                specialized_phase=spec.phase,
+                joint_angles=spec.joint_angles,
+                target_ranges=spec.target_ranges,
+                form_score=spec.form_score,
+                form_breakdown=spec.form_breakdown,
+                feedback_messages=spec.feedback_messages,
+                left_repetitions=spec.left_repetitions,
+                right_repetitions=spec.right_repetitions,
+                tracking_confidence=spec.tracking_confidence,
+                has_technique_warning=spec.has_technique_warning,
+                overlay_landmarks=spec.overlay_landmarks,
+                camera_positioning_instructions=self._config.camera_positioning_instructions,
+            )
+
         return SessionFrameUpdate(
             session_id=self._session_id,
             exercise_id=self._config.exercise_id,
@@ -399,6 +470,9 @@ class ExerciseSessionEngine:
             hold_duration_sec=phase_update.hold_duration_sec,
             rep_completed_this_frame=phase_update.rep_completed_this_frame,
             warnings=frame_warnings,
+            tracking_confidence=round(float(pose_res.overall_confidence), 3),
+            overlay_landmarks=overlay_landmarks,
+            camera_positioning_instructions=self._config.camera_positioning_instructions,
         )
 
     def process_frame_stream(
@@ -493,6 +567,27 @@ class ExerciseSessionEngine:
         all_warnings = [*self._session_warnings, *quality_report.warnings]
         reliable = quality_report.evaluation_reliable and not self._session_warnings
 
+        form_score: float | None = None
+        form_breakdown: dict[str, float] = {}
+        left_reps: int | None = None
+        right_reps: int | None = None
+        suggestions: list[str] = []
+
+        if self._specialized_analyzer is not None:
+            form_breakdown = self._specialized_analyzer._compute_form_breakdown()
+            form_score = self._specialized_analyzer._last_form_score
+            suggestions = self._specialized_analyzer.get_improvement_suggestions()
+            if self._last_specialized_out is not None:
+                left_reps = self._last_specialized_out.left_repetitions
+                right_reps = self._last_specialized_out.right_repetitions
+                rep_summary = rep_summary.model_copy(
+                    update={
+                        "total_repetitions": self._last_specialized_out.total_repetitions,
+                        "valid_repetitions": self._last_specialized_out.valid_repetitions,
+                        "invalid_repetitions": self._last_specialized_out.invalid_repetitions,
+                    }
+                )
+
         return ExerciseSessionSummary(
             session_id=self._session_id,
             patient_id=self._patient_id,
@@ -514,6 +609,11 @@ class ExerciseSessionEngine:
             repetition_summary=rep_summary,
             movement_quality=quality_report,
             warnings=all_warnings,
+            form_score=form_score,
+            form_breakdown=form_breakdown,
+            left_repetitions=left_reps,
+            right_repetitions=right_reps,
+            improvement_suggestions=suggestions,
         )
 
     def close(self) -> None:

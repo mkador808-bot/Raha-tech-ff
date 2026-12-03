@@ -1,27 +1,34 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLanguage } from '@/context/LanguageContext';
 import type { ExercisePrescription } from '@/lib/types';
 import {
   normalizeMobileCameraStreamUrl,
   resolveDefaultMobileCameraUrl,
 } from '@/lib/rehabilitation/mobile-camera';
+import { ExerciseAudioAlerts } from '@/lib/rehabilitation/audio-alerts';
+import SkeletonOverlayCanvas, { type OverlayLandmark } from '@/components/SkeletonOverlayCanvas';
 import {
   Activity,
   AlertCircle,
   AlertTriangle,
+  Award,
   Camera,
   CheckCircle2,
+  Info,
   Laptop,
   Loader2,
-  Play,
   Settings,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Square,
   StopCircle,
+  Volume2,
+  VolumeX,
   WifiOff,
+  X,
 } from 'lucide-react';
 
 interface CvWarning {
@@ -51,6 +58,19 @@ interface SessionFrameUpdate {
   hold_duration_sec?: number | null;
   rep_completed_this_frame: boolean;
   warnings: CvWarning[];
+  // Advanced biomechanical & overlay fields
+  specialized_phase?: string | null;
+  joint_angles?: Record<string, number>;
+  target_ranges?: Record<string, Record<string, number>>;
+  form_score?: number | null;
+  form_breakdown?: Record<string, number>;
+  feedback_messages?: string[];
+  left_repetitions?: number | null;
+  right_repetitions?: number | null;
+  tracking_confidence?: number;
+  has_technique_warning?: boolean;
+  overlay_landmarks?: Record<string, OverlayLandmark>;
+  camera_positioning_instructions?: string | null;
 }
 
 interface ExerciseSessionSummary {
@@ -79,6 +99,11 @@ interface ExerciseSessionSummary {
     feedback_messages?: string[];
   };
   warnings?: CvWarning[];
+  form_score?: number | null;
+  form_breakdown?: Record<string, number>;
+  left_repetitions?: number | null;
+  right_repetitions?: number | null;
+  improvement_suggestions?: string[];
   review_status?: string;
   disclaimer?: string;
 }
@@ -109,6 +134,35 @@ export interface LiveExerciseTrackerProps {
 const TARGET_FPS = 6;
 const FRAME_INTERVAL_MS = Math.round(1000 / TARGET_FPS); // ~167 ms
 const MAX_WS_BUFFERED_BYTES = 256 * 1024;
+const PHASE_STEPS = ['START', 'MOVING', 'PEAK', 'RETURN', 'COMPLETED'] as const;
+
+function formatAngleLabel(key: string, isAr: boolean): string {
+  const labels: Record<string, [string, string]> = {
+    elbow: ['زاوية المرفق', 'Elbow'],
+    back_alignment: ['استقامة الظهر', 'Back Alignment'],
+    left_shoulder: ['الكتف الأيسر', 'Left Shoulder'],
+    right_shoulder: ['الكتف الأيمن', 'Right Shoulder'],
+    left_elbow: ['المرفق الأيسر', 'Left Elbow'],
+    right_elbow: ['المرفق الأيمن', 'Right Elbow'],
+    left_hip: ['الورك الأيسر', 'Left Hip'],
+    right_hip: ['الورك الأيمن', 'Right Hip'],
+    torso_lean: ['ميل الجذع', 'Torso Lean'],
+  };
+  const pair = labels[key];
+  if (!pair) return key.replace(/_/g, ' ');
+  return isAr ? pair[0] : pair[1];
+}
+
+function formatTargetRange(range?: Record<string, number>): string | null {
+  if (!range) return null;
+  if (range.peak_min !== undefined && range.peak_max !== undefined) {
+    return `${Math.round(range.peak_min)}–${Math.round(range.peak_max)}°`;
+  }
+  if (range.min !== undefined && range.max !== undefined) {
+    return `${Math.round(range.min)}–${Math.round(range.max)}°`;
+  }
+  return null;
+}
 
 export default function LiveExerciseTracker({
   exercise,
@@ -128,15 +182,19 @@ export default function LiveExerciseTracker({
   const timerRef = useRef<number | null>(null);
   const activeExerciseIdRef = useRef<string>(exercise.canonicalExerciseId || '');
   const finalizingRef = useRef<boolean>(false);
+  const startingRef = useRef<boolean>(false);
   const mobileFetchInFlightRef = useRef<boolean>(false);
   const activeMobileUrlRef = useRef<string>('');
   const autoStartedRef = useRef<boolean>(false);
+  const audioRef = useRef<ExerciseAudioAlerts | null>(null);
+  const prevValidRepsRef = useRef<number>(0);
 
   const [cameraSource, setCameraSource] = useState<CameraSource>(initialCameraSource);
   const [mobileCameraUrl, setMobileCameraUrl] = useState<string>(() =>
     resolveDefaultMobileCameraUrl()
   );
   const [showSettings, setShowSettings] = useState<boolean>(false);
+  const [muted, setMuted] = useState<boolean>(false);
   const [verifiedMobileStreamUrl, setVerifiedMobileStreamUrl] = useState<string | null>(null);
 
   const [side, setSide] = useState<'right' | 'left'>('right');
@@ -146,9 +204,14 @@ export default function LiveExerciseTracker({
   const [finalSummary, setFinalSummary] = useState<ExerciseSessionSummary | null>(null);
   const [framesSent, setFramesSent] = useState(0);
 
+  if (!audioRef.current) {
+    audioRef.current = new ExerciseAudioAlerts();
+  }
+
   const cleanupMediaAndSocket = useCallback(() => {
     mobileFetchInFlightRef.current = false;
     activeMobileUrlRef.current = '';
+    startingRef.current = false;
     setVerifiedMobileStreamUrl(null);
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
@@ -182,12 +245,39 @@ export default function LiveExerciseTracker({
     }
   }, []);
 
-  // Always release camera and WebSocket on component unmount
+  // Guaranteed cleanup on unmount
   useEffect(() => {
     return () => {
       cleanupMediaAndSocket();
+      audioRef.current?.dispose();
     };
   }, [cleanupMediaAndSocket]);
+
+  const handleCloseModal = useCallback(() => {
+    finalizingRef.current = true;
+    cleanupMediaAndSocket();
+    onClose?.();
+  }, [cleanupMediaAndSocket, onClose]);
+
+  // Escape key closes modal cleanly
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleCloseModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleCloseModal]);
+
+  const toggleMute = () => {
+    const next = !muted;
+    setMuted(next);
+    audioRef.current?.setMuted(next);
+    if (!next) {
+      audioRef.current?.unlock();
+    }
+  };
 
   const persistSummaryToWorkspace = useCallback(
     async (summary: ExerciseSessionSummary, signature: string) => {
@@ -218,9 +308,7 @@ export default function LiveExerciseTracker({
           return;
         }
         setStatus('saved');
-        if (onSessionSaved) {
-          onSessionSaved({ session: data.session, romPoint: data.romPoint ?? null });
-        }
+        onSessionSaved?.({ session: data.session, romPoint: data.romPoint ?? null });
       } catch {
         setStatus('error');
         setErrorMessage(
@@ -266,9 +354,7 @@ export default function LiveExerciseTracker({
                 setFramesSent((n) => n + 1);
               }
             })
-            .catch(() => {
-              // Ignore transient frame encoding error
-            });
+            .catch(() => {});
         },
         'image/jpeg',
         0.72
@@ -298,9 +384,7 @@ export default function LiveExerciseTracker({
             setFramesSent((n) => n + 1);
           }
         })
-        .catch(() => {
-          // Transient mobile snapshot drop; next interval will retry
-        })
+        .catch(() => {})
         .finally(() => {
           mobileFetchInFlightRef.current = false;
         });
@@ -308,18 +392,24 @@ export default function LiveExerciseTracker({
   }, []);
 
   const handleStartTracking = async (overrideSource?: CameraSource) => {
+    if (startingRef.current) return;
+    startingRef.current = true;
+    audioRef.current?.unlock();
+
     const selectedSource: CameraSource = overrideSource ?? cameraSource;
     setCameraSource(selectedSource);
     setShowSettings(false);
 
     cleanupMediaAndSocket();
+    startingRef.current = true;
     finalizingRef.current = false;
+    prevValidRepsRef.current = 0;
     setErrorMessage(null);
     setFinalSummary(null);
     setLatestUpdate(null);
     setFramesSent(0);
 
-    // 0. If Mobile Camera (IP Webcam) is selected, test the stream URL BEFORE starting the CV session
+    // 0. If Mobile Camera (IP Webcam) is selected, test stream URL BEFORE starting CV session
     let verifiedMobileUrl: string | null = null;
     if (selectedSource === 'mobile') {
       setStatus('testing_mobile_camera');
@@ -337,23 +427,22 @@ export default function LiveExerciseTracker({
           success?: boolean;
           streamUrl?: string;
           error?: string;
-          errorCode?: string;
         } | null;
         if (!testRes.ok || !testJson?.success || !testJson?.streamUrl) {
+          startingRef.current = false;
           setStatus('error');
-          const apiMsg = testJson?.error?.trim();
           setErrorMessage(
-            apiMsg
-              ? apiMsg
-              : isAr
+            testJson?.error?.trim() ||
+              (isAr
                 ? `فشل اختبار اتصال كاميرا الهاتف (HTTP ${testRes.status}) على الرابط ${normalized}.`
-                : `Mobile Camera test failed (HTTP ${testRes.status}) for ${normalized}.`
+                : `Mobile Camera test failed (HTTP ${testRes.status}) for ${normalized}.`)
           );
           return;
         }
         verifiedMobileUrl = String(testJson.streamUrl);
         setVerifiedMobileStreamUrl(verifiedMobileUrl);
       } catch {
+        startingRef.current = false;
         setStatus('error');
         setErrorMessage(
           isAr
@@ -367,11 +456,7 @@ export default function LiveExerciseTracker({
     setStatus('initializing');
 
     // 1. Request authenticated short-lived HMAC session token from Next.js
-    let startData: {
-      wsUrl: string;
-      token: string;
-      exerciseId: string;
-    };
+    let startData: { wsUrl: string; token: string; exerciseId: string };
     try {
       const res = await fetch('/api/cv/session/start', {
         method: 'POST',
@@ -411,10 +496,11 @@ export default function LiveExerciseTracker({
       return;
     }
 
-    // 2. For Laptop Camera only, request browser camera permission (independent of Mobile Camera)
+    // 2. For Laptop Camera only, request browser camera permission
     if (selectedSource === 'laptop') {
       setStatus('requesting_camera');
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        cleanupMediaAndSocket();
         setStatus('error');
         setErrorMessage(
           isAr
@@ -426,11 +512,7 @@ export default function LiveExerciseTracker({
 
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            width: { ideal: 640 },
-            height: { ideal: 480 },
-            facingMode: 'user',
-          },
+          video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' },
           audio: false,
         });
         streamRef.current = stream;
@@ -445,14 +527,12 @@ export default function LiveExerciseTracker({
         if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
           setErrorMessage(
             isAr
-              ? 'تم رفض إذن الكاميرا. يرجى السماح بالوصول للكاميرا من إعدادات المتصفح ثم المحاولة مجدداً.'
-              : 'Camera permission was denied. Please allow camera access in your browser settings and try again.'
+              ? 'تم رفض إذن الكاميرا. يرجى السماح بالوصول للكاميرا من إعدادات المتصفح.'
+              : 'Camera permission was denied. Please allow camera access in your browser settings.'
           );
         } else if (name === 'NotFoundError') {
           setErrorMessage(
-            isAr
-              ? 'لم يتم العثور على كاميرا متصلة بهذا الجهاز.'
-              : 'No camera device was found on this machine.'
+            isAr ? 'لم يتم العثور على كاميرا متصلة بهذا الجهاز.' : 'No camera device was found.'
           );
         } else {
           setErrorMessage(
@@ -475,6 +555,7 @@ export default function LiveExerciseTracker({
       try {
         const msg = JSON.parse(String(event.data));
         if (msg.type === 'session_started') {
+          startingRef.current = false;
           setStatus('tracking');
           if (selectedSource === 'mobile' && verifiedMobileUrl) {
             startMobileFrameCaptureLoop(ws, verifiedMobileUrl);
@@ -484,7 +565,15 @@ export default function LiveExerciseTracker({
           return;
         }
         if (msg.type === 'frame_update' && msg.update) {
-          setLatestUpdate(msg.update as SessionFrameUpdate);
+          const upd = msg.update as SessionFrameUpdate;
+          setLatestUpdate(upd);
+
+          if (upd.valid_repetitions > prevValidRepsRef.current) {
+            prevValidRepsRef.current = upd.valid_repetitions;
+            audioRef.current?.playValidRep();
+          } else if (upd.has_technique_warning) {
+            audioRef.current?.playTechniqueWarning();
+          }
           return;
         }
         if (msg.type === 'session_summary' && msg.summary) {
@@ -502,7 +591,7 @@ export default function LiveExerciseTracker({
           );
         }
       } catch {
-        // Ignore malformed non-JSON messages
+        // Ignore malformed messages
       }
     };
 
@@ -512,7 +601,7 @@ export default function LiveExerciseTracker({
         setStatus('error');
         setErrorMessage(
           isAr
-            ? `تعذر الاتصال بخدمة التحليل الحركي (${startData.wsUrl}). تأكد من تشغيل خدمة Python المحلية على المنفذ 8001.`
+            ? `تعذر الاتصال بخدمة التحليل الحركي (${startData.wsUrl}). تأكد من تشغيل خدمة Python المحلية على 127.0.0.1:8001.`
             : `Could not connect to the CV WebSocket service (${startData.wsUrl}). Ensure the local Python service is running on 127.0.0.1:8001.`
         );
       }
@@ -523,6 +612,7 @@ export default function LiveExerciseTracker({
         window.clearInterval(timerRef.current);
         timerRef.current = null;
       }
+      startingRef.current = false;
       if (!finalizingRef.current && ev.code !== 1000) {
         cleanupMediaAndSocket();
         setStatus((prev) => (prev === 'saved' || prev === 'saving' ? prev : 'error'));
@@ -536,7 +626,6 @@ export default function LiveExerciseTracker({
     };
   };
 
-  // One-click auto-start when launched directly from the exercise card
   useEffect(() => {
     if (autoStart && !autoStartedRef.current) {
       autoStartedRef.current = true;
@@ -553,6 +642,7 @@ export default function LiveExerciseTracker({
   };
 
   const handleFinishSession = () => {
+    if (finalizingRef.current) return;
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       cleanupMediaAndSocket();
@@ -583,355 +673,620 @@ export default function LiveExerciseTracker({
     status === 'finalizing' ||
     status === 'saving';
 
-  const currentAngle = latestUpdate?.primary_joint_angle?.angle_deg;
-  const currentConfidence = latestUpdate?.primary_joint_angle?.confidence;
+  const validReps =
+    latestUpdate?.valid_repetitions ?? finalSummary?.repetition_summary?.valid_repetitions ?? 0;
+  const invalidReps =
+    latestUpdate?.invalid_repetitions ?? finalSummary?.repetition_summary?.invalid_repetitions ?? 0;
+  const totalReps = validReps + invalidReps;
+  const targetReps = Math.max(1, exercise.repetitions || 10);
+  const completionPct = Math.min(100, Math.round((validReps / targetReps) * 100));
+
+  const currentPhase = useMemo(() => {
+    const raw = (latestUpdate?.specialized_phase || latestUpdate?.phase || 'START').toUpperCase();
+    if (PHASE_STEPS.includes(raw as (typeof PHASE_STEPS)[number])) return raw;
+    if (raw === 'IDLE') return 'START';
+    return 'MOVING';
+  }, [latestUpdate]);
+
+  const formScore =
+    latestUpdate?.form_score ?? finalSummary?.form_score ?? null;
+  const formBreakdown =
+    latestUpdate?.form_breakdown && Object.keys(latestUpdate.form_breakdown).length > 0
+      ? latestUpdate.form_breakdown
+      : finalSummary?.form_breakdown ?? {};
+
+  const jointAngles = useMemo(() => {
+    if (latestUpdate?.joint_angles && Object.keys(latestUpdate.joint_angles).length > 0) {
+      return latestUpdate.joint_angles;
+    }
+    if (latestUpdate?.primary_joint_angle?.angle_deg !== undefined) {
+      return {
+        [latestUpdate.primary_joint_angle.joint_name || 'joint']:
+          latestUpdate.primary_joint_angle.angle_deg,
+      };
+    }
+    return {};
+  }, [latestUpdate]);
+
+  const confidencePct = Math.round((latestUpdate?.tracking_confidence ?? 0) * 100);
+  const outOfFrameWarning = latestUpdate?.warnings?.some(
+    (w) => w.code === 'UNRELIABLE_LANDMARKS' || w.code === 'NO_POSE_DETECTED'
+  );
 
   return (
-    <div className="rounded-2xl border-2 border-raha-gold-400/70 bg-slate-50 dark:bg-slate-950/70 p-4 sm:p-5 space-y-4">
-      {/* Header + Settings & Close */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Camera className="w-5 h-5 text-raha-gold-500" />
-          <h3 className="text-sm font-black text-slate-900 dark:text-white">
-            {isAr ? 'التتبع الحركي المباشر بالذكاء الاصطناعي' : 'Live AI Exercise Tracking'}
-          </h3>
-        </div>
-        <div className="flex items-center gap-2">
-          {!isTracking && !isBusy && (
+    <div
+      className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xl flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
+      role="dialog"
+      aria-modal="true"
+      aria-label={isAr ? 'لوحة التتبع الحركي الذكي' : 'AI Physiotherapy Exercise Monitor'}
+    >
+      <div className="w-full max-w-6xl max-h-[95vh] overflow-y-auto rounded-3xl border border-white/15 bg-slate-900/90 text-slate-100 shadow-2xl flex flex-col">
+        {/* TOP BAR */}
+        <header className="flex flex-wrap items-center justify-between gap-3 px-5 py-4 border-b border-white/10 bg-slate-950/60">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-raha-gold-500 to-amber-600 flex items-center justify-center text-slate-950 shrink-0 shadow-lg shadow-amber-500/20">
+              <Sparkles className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-black text-white truncate">
+                {isAr ? exercise.titleAr : exercise.titleEn}
+              </h2>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/10 text-slate-200 font-semibold">
+                  {cameraSource === 'mobile' ? (
+                    <Smartphone className="w-3 h-3 text-raha-gold-400" />
+                  ) : (
+                    <Laptop className="w-3 h-3 text-raha-gold-400" />
+                  )}
+                  {cameraSource === 'mobile'
+                    ? isAr
+                      ? 'كاميرا الهاتف (IP Webcam)'
+                      : 'Mobile Camera (IP Webcam)'
+                    : isAr
+                      ? 'كاميرا الجهاز'
+                      : 'Laptop Camera'}
+                </span>
+
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full font-bold ${
+                    isTracking
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                      : status === 'error'
+                        ? 'bg-red-500/20 text-red-300 border border-red-500/40'
+                        : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      isTracking
+                        ? 'bg-emerald-400 animate-pulse'
+                        : status === 'error'
+                          ? 'bg-red-400'
+                          : 'bg-amber-400'
+                    }`}
+                  />
+                  {status.replace(/_/g, ' ').toUpperCase()}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setShowSettings((v) => !v)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors"
+              onClick={toggleMute}
+              className="p-2 rounded-xl border border-white/15 bg-white/5 hover:bg-white/10 text-slate-200 transition-colors"
+              title={muted ? (isAr ? 'تشغيل الصوت' : 'Unmute Audio') : isAr ? 'كتم الصوت' : 'Mute Audio'}
             >
-              <Settings className="w-3.5 h-3.5" />
-              <span>{isAr ? 'إعدادات' : 'Settings'}</span>
+              {muted ? <VolumeX className="w-4 h-4 text-red-400" /> : <Volume2 className="w-4 h-4 text-emerald-400" />}
             </button>
-          )}
-          {onClose && !isTracking && !isBusy && (
+
+            {!isTracking && !isBusy && (
+              <button
+                type="button"
+                onClick={() => setShowSettings((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold transition-colors ${
+                  showSettings
+                    ? 'border-raha-gold-400 bg-raha-gold-500/20 text-raha-gold-300'
+                    : 'border-white/15 bg-white/5 hover:bg-white/10 text-slate-200'
+                }`}
+              >
+                <Settings className="w-3.5 h-3.5" />
+                <span>{isAr ? 'إعدادات' : 'Settings'}</span>
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={onClose}
-              className="text-xs font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-white px-1"
+              onClick={handleCloseModal}
+              className="p-2 rounded-xl border border-white/15 bg-white/5 hover:bg-red-500/20 hover:border-red-500/40 text-slate-200 hover:text-red-200 transition-colors"
+              title={isAr ? 'إغلاق' : 'Close'}
             >
-              {isAr ? 'إغلاق' : 'Close'}
+              <X className="w-4 h-4" />
             </button>
-          )}
-        </div>
-      </div>
+          </div>
+        </header>
 
-      <div className="flex items-start gap-2 p-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-[11px] text-blue-900 dark:text-blue-200">
-        <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
-        <span>
-          {isAr
-            ? 'الخصوصية والأمان: يتم تحليل إطارات الكاميرا مؤقتاً في الذاكرة فقط (~6 إطارات/ثانية) ولا يتم تسجيل أو حفظ أي فيديو. القياسات تقديرية (2D CV) وتخضع لمراجعة أخصائي العلاج الطبيعي وليست تشخيصاً طبياً.'
-            : 'Privacy & Safety: Camera frames are analyzed transiently in memory (~6 FPS) and are never recorded or stored. Metrics are estimated 2D CV drafts pending physiotherapist review, not a clinical diagnosis.'}
-        </span>
-      </div>
-
-      {/* Optional Advanced Settings (Hidden by Default) */}
-      {showSettings && !isTracking && !isBusy && (
-        <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
-          <div className="space-y-1.5">
-            <label className="block font-semibold text-slate-700 dark:text-slate-200">
-              {isAr ? 'رابط بث كاميرا الهاتف (IP Webcam):' : 'Mobile Camera (IP Webcam) Stream URL:'}
-            </label>
-            <div className="flex flex-col sm:flex-row gap-2">
+        {/* Optional Advanced Settings Drawer (Hidden by Default) */}
+        {showSettings && !isTracking && !isBusy && (
+          <div className="px-5 py-3.5 bg-slate-950/70 border-b border-white/10 flex flex-col md:flex-row items-start md:items-center justify-between gap-3 text-xs">
+            <div className="flex-1 w-full flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <label className="font-semibold text-slate-300 shrink-0">
+                {isAr ? 'رابط IP Webcam:' : 'IP Webcam URL:'}
+              </label>
               <input
                 type="url"
                 value={mobileCameraUrl}
                 onChange={(e) => setMobileCameraUrl(e.target.value)}
                 placeholder={resolveDefaultMobileCameraUrl()}
-                className="flex-1 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-xs text-slate-900 dark:text-white"
+                className="flex-1 px-3 py-1.5 rounded-xl border border-white/15 bg-slate-900 font-mono text-xs text-white"
               />
               <button
                 type="button"
                 onClick={() => setMobileCameraUrl(resolveDefaultMobileCameraUrl())}
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+                className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 font-semibold"
               >
-                {isAr ? 'استعادة الافتراضي' : 'Reset Default'}
+                {isAr ? 'الافتراضي' : 'Reset'}
               </button>
             </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-slate-600 dark:text-slate-300">
-              {isAr ? 'الجانب المستهدف:' : 'Tracked Side:'}
-            </span>
-            {(['right', 'left'] as const).map((opt) => (
-              <button
-                key={opt}
-                type="button"
-                onClick={() => setSide(opt)}
-                className={`px-3 py-1 rounded-lg font-bold border transition-colors ${
-                  side === opt
-                    ? 'border-raha-gold-500 bg-raha-gold-500 text-slate-950'
-                    : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300'
-                }`}
-              >
-                {opt === 'right' ? (isAr ? 'اليمين' : 'Right') : isAr ? 'اليسار' : 'Left'}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Live Video Preview & Telemetry */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        <div className="lg:col-span-7 relative aspect-video rounded-2xl overflow-hidden bg-slate-900 border border-slate-700 flex items-center justify-center">
-          <video
-            ref={videoRef}
-            playsInline
-            muted
-            className={`w-full h-full object-cover ${
-              cameraSource === 'laptop' &&
-              (status === 'tracking' || status === 'connecting' || status === 'finalizing')
-                ? 'block'
-                : 'hidden'
-            }`}
-          />
-          {cameraSource === 'mobile' &&
-            verifiedMobileStreamUrl &&
-            (status === 'tracking' || status === 'connecting' || status === 'finalizing') && (
-              // Native MJPEG preview from local IP Webcam stream
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={verifiedMobileStreamUrl}
-                alt="Mobile Camera Live Stream"
-                className="w-full h-full object-cover"
-              />
-            )}
-          <canvas ref={canvasRef} className="hidden" />
-
-          {!(status === 'tracking' || status === 'connecting' || status === 'finalizing') && (
-            <div className="text-center p-6 space-y-2 text-slate-400">
-              {isBusy ? (
-                <>
-                  <Loader2 className="w-8 h-8 text-raha-gold-500 animate-spin mx-auto" />
-                  <p className="text-xs font-semibold text-slate-200">
-                    {status === 'testing_mobile_camera' &&
-                      (isAr ? 'جاري اختبار اتصال كاميرا الهاتف...' : 'Testing Mobile Camera stream...')}
-                    {status === 'initializing' &&
-                      (isAr ? 'جاري التحقق من التمرين الموصوف...' : 'Authorizing assigned exercise...')}
-                    {status === 'requesting_camera' &&
-                      (isAr ? 'يرجى السماح بالوصول للكاميرا...' : 'Waiting for camera permission...')}
-                    {status === 'saving' &&
-                      (isAr ? 'جاري حفظ نتائج الجلسة...' : 'Saving session results...')}
-                  </p>
-                </>
-              ) : (
-                <>
-                  <Camera className="w-9 h-9 mx-auto opacity-70" />
-                  <p className="text-xs">
-                    {cameraSource === 'mobile'
-                      ? isAr
-                        ? 'اضغط "بدء التتبع" لفحص بث IP Webcam وبدء التتبع المباشر.'
-                        : 'Click "Start" to test the IP Webcam stream and begin live tracking.'
-                      : isAr
-                        ? 'اضغط "بدء التتبع" لتشغيل الكاميرا والبدء.'
-                        : 'Click "Start" to enable your camera and begin real-time tracking.'}
-                  </p>
-                </>
-              )}
-            </div>
-          )}
-
-          {isTracking && (
-            <div className="absolute top-3 start-3 flex items-center gap-2 px-2.5 py-1 rounded-full bg-black/70 text-white text-[11px] font-bold">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              <span>
-                {isAr ? 'مباشر' : 'LIVE'} • {framesSent} {isAr ? 'إطار' : 'frames'}
-              </span>
-            </div>
-          )}
-        </div>
-
-        {/* Real-Time Metrics Panel */}
-        <div className="lg:col-span-5 space-y-3">
-          <div className="grid grid-cols-2 gap-2.5 text-center">
-            <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-              <div className="text-[10px] font-semibold text-slate-500">
-                {isAr ? 'التكرارات الصحيحة' : 'Valid Reps'}
-              </div>
-              <div className="text-2xl font-black text-emerald-600 dark:text-emerald-400 font-mono">
-                {latestUpdate?.valid_repetitions ?? finalSummary?.repetition_summary?.valid_repetitions ?? 0}
-                <span className="text-xs text-slate-400"> / {exercise.repetitions}</span>
-              </div>
-            </div>
-
-            <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-              <div className="text-[10px] font-semibold text-slate-500">
-                {isAr ? 'الزاوية / المدى (ROM)' : 'Joint Angle / ROM'}
-              </div>
-              <div className="text-2xl font-black text-raha-gold-600 dark:text-raha-gold-400 font-mono">
-                {currentAngle !== undefined
-                  ? `${Math.round(currentAngle)}°`
-                  : finalSummary?.rom_summary?.average_rom != null
-                    ? `${Math.round(finalSummary.rom_summary.average_rom)}°`
-                    : '--'}
-              </div>
-              <div className="text-[10px] text-slate-400">
-                {isAr ? 'الهدف' : 'Target'}: {exercise.targetRomAngle}°
-              </div>
-            </div>
-
-            <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-              <div className="text-[10px] font-semibold text-slate-500">
-                {isAr ? 'مرحلة الحركة' : 'Movement Phase'}
-              </div>
-              <div className="text-xs font-extrabold text-slate-900 dark:text-white uppercase mt-1">
-                {latestUpdate?.phase ?? 'idle'}
-              </div>
-            </div>
-
-            <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-              <div className="text-[10px] font-semibold text-slate-500">
-                {isAr ? 'جودة التتبع' : 'Tracking Status'}
-              </div>
-              <div className="text-xs font-extrabold mt-1">
-                {latestUpdate ? (
-                  latestUpdate.pose_detected ? (
-                    <span className="text-emerald-600 dark:text-emerald-400">
-                      {isAr ? 'تم رصد الجسم' : 'Pose Detected'}
-                      {currentConfidence !== undefined ? ` (${Math.round(currentConfidence * 100)}%)` : ''}
-                    </span>
-                  ) : (
-                    <span className="text-amber-600 dark:text-amber-400">
-                      {isAr ? 'الجسم غير واضح' : 'No Pose'}
-                    </span>
-                  )
-                ) : (
-                  <span className="text-slate-400">--</span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Live Warnings */}
-          {latestUpdate && latestUpdate.warnings.length > 0 && (
-            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 space-y-1 text-[11px] text-amber-900 dark:text-amber-200">
-              <div className="font-bold flex items-center gap-1.5">
-                <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                <span>{isAr ? 'تنبيهات التتبع المباشر:' : 'Live Tracking Warnings:'}</span>
-              </div>
-              {latestUpdate.warnings.slice(0, 3).map((w, idx) => (
-                <p key={idx}>• {w.message || w.code}</p>
+            <div className="flex items-center gap-2">
+              <span className="text-slate-400 font-semibold">{isAr ? 'الجانب:' : 'Side:'}</span>
+              {(['right', 'left'] as const).map((opt) => (
+                <button
+                  key={opt}
+                  type="button"
+                  onClick={() => setSide(opt)}
+                  className={`px-3 py-1 rounded-lg font-bold border ${
+                    side === opt
+                      ? 'border-raha-gold-400 bg-raha-gold-500 text-slate-950'
+                      : 'border-white/15 bg-white/5 text-slate-300'
+                  }`}
+                >
+                  {opt === 'right' ? (isAr ? 'يمين' : 'Right') : isAr ? 'يسار' : 'Left'}
+                </button>
               ))}
             </div>
-          )}
-        </div>
-      </div>
-
-      {/* Error State */}
-      {errorMessage && (
-        <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-xs text-red-700 dark:text-red-300">
-          {errorMessage.includes('127.0.0.1') || errorMessage.includes('8001') ? (
-            <WifiOff className="w-4 h-4 shrink-0 mt-0.5" />
-          ) : (
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-          )}
-          <span>{errorMessage}</span>
-        </div>
-      )}
-
-      {/* Saved Final Summary */}
-      {finalSummary && status === 'saved' && (
-        <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 space-y-2 text-xs text-emerald-900 dark:text-emerald-200">
-          <div className="flex items-center gap-2 font-black text-sm">
-            <CheckCircle2 className="w-5 h-5 text-emerald-600" />
-            <span>
-              {isAr
-                ? 'تم إنهاء الجلسة وحفظ النتائج في سجلك الطبي (بانتظار مراجعة الأخصائي)'
-                : 'Session Completed & Saved (Pending Physiotherapist Review)'}
-            </span>
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
-            <div>
-              <span className="text-[10px] block opacity-75">{isAr ? 'التكرارات الصحيحة' : 'Valid Reps'}</span>
-              <span className="font-bold">
-                {finalSummary.repetition_summary?.valid_repetitions ?? 0} /{' '}
-                {finalSummary.repetition_summary?.total_repetitions ?? 0}
-              </span>
+        )}
+
+        {/* MAIN SPLIT BODY: LEFT CAMERA + SKELETON | RIGHT ANALYTICS */}
+        <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* LEFT PANEL */}
+          <div className="lg:col-span-7 space-y-4">
+            <div className="relative aspect-video rounded-2xl overflow-hidden bg-slate-950 border border-white/15 shadow-inner flex items-center justify-center">
+              <video
+                ref={videoRef}
+                playsInline
+                muted
+                className={`w-full h-full object-cover ${
+                  cameraSource === 'laptop' &&
+                  (status === 'tracking' || status === 'connecting' || status === 'finalizing')
+                    ? 'block'
+                    : 'hidden'
+                }`}
+              />
+              {cameraSource === 'mobile' &&
+                verifiedMobileStreamUrl &&
+                (status === 'tracking' || status === 'connecting' || status === 'finalizing') && (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={verifiedMobileStreamUrl}
+                    alt="Mobile Camera Live Stream"
+                    className="w-full h-full object-cover"
+                  />
+                )}
+              <canvas ref={canvasRef} className="hidden" />
+
+              {/* Real MediaPipe Skeleton Overlay (Green = OK, Red = Technique Warning) */}
+              {isTracking && latestUpdate?.overlay_landmarks && (
+                <SkeletonOverlayCanvas
+                  landmarks={latestUpdate.overlay_landmarks}
+                  jointAngles={jointAngles}
+                  hasTechniqueWarning={Boolean(latestUpdate.has_technique_warning)}
+                />
+              )}
+
+              {/* Idle / Loading Overlay */}
+              {!(status === 'tracking' || status === 'connecting' || status === 'finalizing') && (
+                <div className="text-center p-6 space-y-2 text-slate-400">
+                  {isBusy ? (
+                    <>
+                      <Loader2 className="w-9 h-9 text-raha-gold-400 animate-spin mx-auto" />
+                      <p className="text-xs font-semibold text-slate-200">
+                        {status === 'testing_mobile_camera' &&
+                          (isAr ? 'جاري فحص بث IP Webcam...' : 'Testing IP Webcam stream...')}
+                        {status === 'initializing' &&
+                          (isAr ? 'جاري التحقق من التمرين الموصوف...' : 'Authorizing assigned prescription...')}
+                        {status === 'requesting_camera' &&
+                          (isAr ? 'يرجى السماح بالوصول للكاميرا...' : 'Requesting camera permission...')}
+                        {status === 'saving' &&
+                          (isAr ? 'جاري حفظ الجلسة...' : 'Saving session to your medical record...')}
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <Camera className="w-10 h-10 mx-auto opacity-60" />
+                      <p className="text-xs">
+                        {isAr
+                          ? 'اختر بدء كاميرا الهاتف أو كاميرا الجهاز للبدء.'
+                          : 'Click Start Mobile Camera AI or Laptop Camera to begin.'}
+                      </p>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* Top-left LIVE + Confidence HUD */}
+              {isTracking && (
+                <div className="absolute top-3 start-3 flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-950/80 border border-white/15 text-[11px] font-bold text-white">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                    LIVE • {framesSent}f
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-950/80 border text-[11px] font-bold ${
+                      confidencePct >= 65
+                        ? 'border-emerald-500/40 text-emerald-300'
+                        : 'border-amber-500/40 text-amber-300'
+                    }`}
+                  >
+                    {isAr ? 'الثقة:' : 'Confidence:'} {confidencePct}%
+                  </span>
+                </div>
+              )}
+
+              {/* Out-of-Frame / Low-Visibility Alert */}
+              {isTracking && outOfFrameWarning && (
+                <div className="absolute top-3 end-3 px-3 py-1.5 rounded-xl bg-amber-500/90 text-slate-950 text-[11px] font-extrabold flex items-center gap-1.5 shadow-lg">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'تأكد من ظهور جسمك بالكامل داخل الإطار' : 'Step fully into frame'}</span>
+                </div>
+              )}
+
+              {/* Camera Positioning Guidance */}
+              {latestUpdate?.camera_positioning_instructions && isTracking && (
+                <div className="absolute bottom-3 start-3 end-3 px-3 py-2 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/10 text-[11px] text-slate-200 flex items-center gap-2">
+                  <Info className="w-3.5 h-3.5 text-raha-gold-400 shrink-0" />
+                  <span className="truncate">{latestUpdate.camera_positioning_instructions}</span>
+                </div>
+              )}
             </div>
-            <div>
-              <span className="text-[10px] block opacity-75">{isAr ? 'متوسط المدى' : 'Avg ROM'}</span>
-              <span className="font-bold">
-                {finalSummary.rom_summary?.average_rom != null
-                  ? `${Math.round(finalSummary.rom_summary.average_rom)}°`
-                  : '--'}
-              </span>
+
+            {/* Action Controls */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {!isTracking && !isBusy && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleStartTracking('mobile')}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-raha-gold-600 to-amber-500 hover:from-raha-gold-500 hover:to-amber-400 text-slate-950 shadow-lg shadow-amber-500/20 transition-all"
+                    >
+                      <Smartphone className="w-4 h-4" />
+                      <span>{isAr ? 'بدء كاميرا الهاتف AI' : 'Start Mobile Camera AI'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleStartTracking('laptop')}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-white/10 hover:bg-white/15 text-white border border-white/15 transition-colors"
+                    >
+                      <Laptop className="w-4 h-4 text-raha-gold-400" />
+                      <span>{isAr ? 'كاميرا الجهاز' : 'Laptop Camera'}</span>
+                    </button>
+                  </>
+                )}
+
+                {isTracking && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleFinishSession}
+                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-lg shadow-emerald-500/20 transition-all"
+                    >
+                      <Activity className="w-4 h-4" />
+                      <span>{isAr ? 'إنهاء وحفظ الجلسة' : 'Complete & Save Session'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleStopWithoutSaving}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-white/10 hover:bg-white/15 text-slate-200 border border-white/15 transition-colors"
+                    >
+                      <StopCircle className="w-4 h-4 text-red-400" />
+                      <span>{isAr ? 'إيقاف' : 'Stop'}</span>
+                    </button>
+                  </>
+                )}
+
+                {isBusy && (
+                  <button
+                    type="button"
+                    onClick={handleStopWithoutSaving}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-white/10 text-slate-200 border border-white/15"
+                  >
+                    <Square className="w-3.5 h-3.5" />
+                    <span>{isAr ? 'إلغاء' : 'Cancel'}</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                <span>{isAr ? 'لا يتم تسجيل أو حفظ أي فيديو' : 'Zero video recorded or stored'}</span>
+              </div>
             </div>
-            <div>
-              <span className="text-[10px] block opacity-75">{isAr ? 'ثبات الحركة' : 'Consistency'}</span>
-              <span className="font-bold uppercase">
-                {finalSummary.movement_quality?.movement_consistency ?? 'unreliable'}
-              </span>
-            </div>
-            <div>
-              <span className="text-[10px] block opacity-75">{isAr ? 'جودة التتبع' : 'Tracking Quality'}</span>
-              <span className="font-bold uppercase">
-                {finalSummary.movement_quality?.tracking_quality ?? 'unreliable'}
-              </span>
-            </div>
+
+            {/* Error Alert */}
+            {errorMessage && (
+              <div className="flex items-start gap-2.5 p-3.5 rounded-2xl bg-red-500/15 border border-red-500/40 text-xs text-red-200">
+                {errorMessage.includes('127.0.0.1') || errorMessage.includes('8001') || errorMessage.includes('ECONNREFUSED') ? (
+                  <WifiOff className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                )}
+                <span>{errorMessage}</span>
+              </div>
+            )}
+          </div>
+
+          {/* RIGHT PANEL: SECTIONS A – G */}
+          <div className="lg:col-span-5 space-y-3.5">
+            {/* G. FINAL SESSION SUMMARY (shown prominently when completed & saved) */}
+            {finalSummary && status === 'saved' ? (
+              <div className="p-5 rounded-2xl bg-gradient-to-b from-emerald-500/15 to-slate-900 border border-emerald-500/40 space-y-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center text-emerald-300">
+                    <Award className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-black text-white">
+                      {isAr ? 'ملخص جلسة التمرين' : 'Session Summary'}
+                    </h3>
+                    <p className="text-[11px] text-emerald-300 font-semibold flex items-center gap-1">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {isAr ? 'تم الحفظ — بانتظار مراجعة الأخصائي' : 'Saved — Pending Physiotherapist Review'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-center">
+                  <div className="p-2.5 rounded-xl bg-white/5 border border-white/10">
+                    <div className="text-[10px] text-slate-400">{isAr ? 'صحيحة / إجمالي' : 'Valid / Total'}</div>
+                    <div className="text-lg font-black text-emerald-400 font-mono">
+                      {finalSummary.repetition_summary?.valid_repetitions ?? validReps} /{' '}
+                      {finalSummary.repetition_summary?.total_repetitions ?? totalReps}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-white/5 border border-white/10">
+                    <div className="text-[10px] text-slate-400">{isAr ? 'متوسط ROM' : 'Avg ROM'}</div>
+                    <div className="text-lg font-black text-raha-gold-400 font-mono">
+                      {finalSummary.rom_summary?.average_rom != null
+                        ? `${Math.round(finalSummary.rom_summary.average_rom)}°`
+                        : '--'}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-white/5 border border-white/10">
+                    <div className="text-[10px] text-slate-400">{isAr ? 'درجة الأداء' : 'Form Score'}</div>
+                    <div className="text-lg font-black text-sky-400 font-mono">
+                      {finalSummary.form_score != null ? `${Math.round(finalSummary.form_score)}%` : '--'}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-white/5 border border-white/10">
+                    <div className="text-[10px] text-slate-400">{isAr ? 'المدة' : 'Duration'}</div>
+                    <div className="text-sm font-bold text-white font-mono">
+                      {Math.round(finalSummary.duration_sec || 0)}s
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-white/5 border border-white/10">
+                    <div className="text-[10px] text-slate-400">{isAr ? 'الثبات' : 'Consistency'}</div>
+                    <div className="text-sm font-bold text-white uppercase">
+                      {finalSummary.movement_quality?.movement_consistency ?? 'fair'}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-white/5 border border-white/10">
+                    <div className="text-[10px] text-slate-400">{isAr ? 'غير مكتملة' : 'Invalid'}</div>
+                    <div className="text-sm font-bold text-amber-300 font-mono">
+                      {finalSummary.repetition_summary?.invalid_repetitions ?? invalidReps}
+                    </div>
+                  </div>
+                </div>
+
+                {finalSummary.left_repetitions != null && finalSummary.right_repetitions != null && (
+                  <div className="flex items-center justify-around p-2.5 rounded-xl bg-white/5 border border-white/10 text-xs">
+                    <span>
+                      {isAr ? 'اليسار:' : 'Left:'}{' '}
+                      <strong className="text-white font-mono">{finalSummary.left_repetitions}</strong>
+                    </span>
+                    <span>
+                      {isAr ? 'اليمين:' : 'Right:'}{' '}
+                      <strong className="text-white font-mono">{finalSummary.right_repetitions}</strong>
+                    </span>
+                  </div>
+                )}
+
+                {finalSummary.improvement_suggestions && finalSummary.improvement_suggestions.length > 0 && (
+                  <div className="p-3 rounded-xl bg-slate-950/60 border border-white/10 space-y-1 text-xs">
+                    <div className="font-bold text-raha-gold-300">
+                      {isAr ? 'مقترحات التحسين:' : 'Improvement Suggestions:'}
+                    </div>
+                    {finalSummary.improvement_suggestions.map((s, idx) => (
+                      <p key={idx} className="text-slate-300">• {s}</p>
+                    ))}
+                  </div>
+                )}
+
+                <p className="text-[10px] text-slate-400 leading-relaxed">
+                  {isAr
+                    ? 'ملاحظة: جميع القياسات تقديرية (2D CV) ومؤقتة لحين مراجعة أخصائي العلاج الطبيعي، ولا تمثل تشخيصاً طبياً.'
+                    : 'Note: All metrics are provisional 2D CV estimates pending physiotherapist review and are not a medical diagnosis.'}
+                </p>
+              </div>
+            ) : (
+              <>
+                {/* A. REPETITION COUNTER */}
+                <div className="p-4 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-between gap-4">
+                  <div>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      {isAr ? 'عداد التكرارات الصحيحة' : 'Repetition Counter'}
+                    </div>
+                    <div className="text-4xl font-black font-mono tracking-tight text-white mt-1">
+                      <span className="text-emerald-400">
+                        {String(validReps).padStart(2, '0')}
+                      </span>
+                      <span className="text-slate-500 text-2xl"> / {String(targetReps).padStart(2, '0')}</span>
+                    </div>
+                    {latestUpdate?.left_repetitions != null && latestUpdate?.right_repetitions != null && (
+                      <div className="flex items-center gap-3 mt-1.5 text-[11px] text-slate-300 font-mono">
+                        <span>L: <strong className="text-sky-300">{latestUpdate.left_repetitions}</strong></span>
+                        <span>R: <strong className="text-amber-300">{latestUpdate.right_repetitions}</strong></span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* F. SESSION PROGRESS RING/STATS */}
+                  <div className="text-end space-y-1">
+                    <div className="text-2xl font-black text-raha-gold-400 font-mono">{completionPct}%</div>
+                    <div className="text-[10px] text-slate-400">
+                      {isAr ? 'إجمالي:' : 'Total:'} <strong className="text-white">{totalReps}</strong> •{' '}
+                      {isAr ? 'غير مكتمل:' : 'Invalid:'}{' '}
+                      <strong className="text-amber-300">{invalidReps}</strong>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Progress Bar */}
+                <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-raha-gold-500 to-emerald-400 transition-all duration-300"
+                    style={{ width: `${completionPct}%` }}
+                  />
+                </div>
+
+                {/* D. MOVEMENT PHASE */}
+                <div className="p-3.5 rounded-2xl bg-white/5 border border-white/10 space-y-2">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                    {isAr ? 'مرحلة الحركة' : 'Movement Phase'}
+                  </div>
+                  <div className="grid grid-cols-5 gap-1">
+                    {PHASE_STEPS.map((step) => {
+                      const active = currentPhase === step;
+                      return (
+                        <div
+                          key={step}
+                          className={`py-1.5 rounded-lg text-center text-[10px] font-extrabold transition-all ${
+                            active
+                              ? 'bg-raha-gold-500 text-slate-950 shadow shadow-amber-500/30'
+                              : 'bg-white/5 text-slate-400'
+                          }`}
+                        >
+                          {step}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* B. JOINT ANGLES */}
+                <div className="p-3.5 rounded-2xl bg-white/5 border border-white/10 space-y-2">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                    {isAr ? 'زوايا المفاصل والمدى المستهدف' : 'Joint Angles & Target Ranges'}
+                  </div>
+                  {Object.keys(jointAngles).length > 0 ? (
+                    <div className="grid grid-cols-2 gap-2">
+                      {Object.entries(jointAngles).map(([key, val]) => {
+                        const targetStr = formatTargetRange(latestUpdate?.target_ranges?.[key]);
+                        return (
+                          <div
+                            key={key}
+                            className="p-2.5 rounded-xl bg-slate-950/60 border border-white/10 flex items-center justify-between"
+                          >
+                            <div>
+                              <div className="text-[10px] text-slate-400">{formatAngleLabel(key, isAr)}</div>
+                              {targetStr && (
+                                <div className="text-[10px] text-slate-500">
+                                  {isAr ? 'هدف:' : 'Target:'} {targetStr}
+                                </div>
+                              )}
+                            </div>
+                            <span className="text-base font-black font-mono text-raha-gold-400">
+                              {Math.round(val)}°
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="text-xs text-slate-500 py-1">
+                      {isAr ? 'بانتظار قراءة زوايا المفاصل...' : 'Waiting for live joint angle readings...'}
+                    </div>
+                  )}
+                </div>
+
+                {/* C. FORM ACCURACY */}
+                <div className="p-3.5 rounded-2xl bg-white/5 border border-white/10 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      {isAr ? 'دقة الأداء الحركي' : 'Form Accuracy (Provisional)'}
+                    </span>
+                    <span className="text-base font-black font-mono text-sky-400">
+                      {formScore != null ? `${Math.round(formScore)}%` : '--'}
+                    </span>
+                  </div>
+                  {Object.keys(formBreakdown).length > 0 && (
+                    <div className="grid grid-cols-4 gap-1.5 text-center text-[10px]">
+                      {(['alignment', 'rom', 'smoothness', 'consistency'] as const).map((k) => (
+                        <div key={k} className="p-1.5 rounded-lg bg-slate-950/60 border border-white/10">
+                          <div className="text-slate-400 capitalize">{k}</div>
+                          <div className="font-bold text-white font-mono">
+                            {formBreakdown[k] != null ? `${Math.round(formBreakdown[k])}%` : '--'}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <p className="text-[10px] text-slate-500">
+                    {isAr
+                      ? 'الحساب: الاستقامة 30% + المدى الحركي 30% + السلاسة 20% + الثبات 20% (تقدير 2D CV غير تشخيصي).'
+                      : 'Formula: Alignment 30% + ROM 30% + Smoothness 20% + Consistency 20% (non-diagnostic 2D CV estimate).'}
+                  </p>
+                </div>
+
+                {/* E. LIVE AI FEEDBACK */}
+                <div
+                  className={`p-3.5 rounded-2xl border space-y-1.5 ${
+                    latestUpdate?.has_technique_warning
+                      ? 'bg-red-500/15 border-red-500/40 text-red-100'
+                      : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-100'
+                  }`}
+                >
+                  <div className="text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5">
+                    {latestUpdate?.has_technique_warning ? (
+                      <AlertTriangle className="w-3.5 h-3.5 text-red-400" />
+                    ) : (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    )}
+                    <span>{isAr ? 'التوجيه الذكي المباشر' : 'Live AI Feedback'}</span>
+                  </div>
+                  {(latestUpdate?.feedback_messages && latestUpdate.feedback_messages.length > 0
+                    ? latestUpdate.feedback_messages
+                    : [
+                        isAr
+                          ? 'ابدأ الحركة ببطء وثبات داخل إطار الكاميرا.'
+                          : 'Begin moving smoothly within the camera frame.',
+                      ]
+                  )
+                    .slice(0, 2)
+                    .map((msg, i) => (
+                      <p key={i} className="text-xs font-semibold">
+                        • {msg}
+                      </p>
+                    ))}
+                </div>
+              </>
+            )}
           </div>
         </div>
-      )}
-
-      {/* Controls: One-Click Start Mobile Camera AI / Laptop Camera / Stop / Finish */}
-      <div className="flex flex-wrap items-center gap-2 pt-1">
-        {!isTracking && !isBusy && (
-          <>
-            <button
-              type="button"
-              onClick={() => void handleStartTracking('mobile')}
-              className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-raha-gold-600 to-raha-gold-500 hover:from-raha-gold-700 hover:to-raha-gold-600 text-white shadow-sm transition-all"
-            >
-              <Smartphone className="w-4 h-4" />
-              <span>{isAr ? 'بدء كاميرا الهاتف AI' : 'Start Mobile Camera AI'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleStartTracking('laptop')}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white border border-slate-700 transition-colors"
-            >
-              <Laptop className="w-4 h-4 text-raha-gold-400" />
-              <span>{isAr ? 'كاميرا الجهاز' : 'Laptop Camera'}</span>
-            </button>
-          </>
-        )}
-
-        {isTracking && (
-          <>
-            <button
-              type="button"
-              onClick={handleFinishSession}
-              className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition-all"
-            >
-              <Activity className="w-4 h-4" />
-              <span>{isAr ? 'إنهاء وحفظ الجلسة' : 'Finish Session'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleStopWithoutSaving}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 transition-colors"
-            >
-              <StopCircle className="w-4 h-4 text-red-500" />
-              <span>{isAr ? 'إيقاف' : 'Stop'}</span>
-            </button>
-          </>
-        )}
-
-        {isBusy && (
-          <button
-            type="button"
-            onClick={handleStopWithoutSaving}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200"
-          >
-            <Square className="w-3.5 h-3.5" />
-            <span>{isAr ? 'إلغاء' : 'Cancel'}</span>
-          </button>
-        )}
       </div>
     </div>
   );

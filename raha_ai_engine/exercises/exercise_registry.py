@@ -71,10 +71,24 @@ class ExerciseRegistry:
         return config
 
     def get(self, exercise_id: str) -> ExerciseConfig:
-        """Return a deep copy of the registered `ExerciseConfig` by ID."""
-        if exercise_id not in self._configs:
-            raise KeyError(f"Unknown exercise_id: '{exercise_id}'")
-        return self._configs[exercise_id].model_copy(deep=True)
+        """Return a deep copy of the registered `ExerciseConfig` by ID (with aliases)."""
+        raw_id = str(exercise_id or "").strip()
+        if raw_id in self._configs:
+            return self._configs[raw_id].model_copy(deep=True)
+
+        lower = raw_id.lower()
+        alias_map = {
+            "wall_pushups": "wall_push_ups",
+            "wall_push_ups": "wall_push_ups",
+            "shoulder_abduction": "shoulder_abduction",
+        }
+        if lower in alias_map and alias_map[lower] in self._configs:
+            return self._configs[alias_map[lower]].model_copy(deep=True)
+
+        if lower == "standing_march":
+            return _build_standing_march_config()
+
+        raise KeyError(f"Unknown exercise_id: '{exercise_id}'")
 
     def get_with_overrides(
         self,
@@ -118,3 +132,102 @@ class ExerciseRegistry:
 
     def __contains__(self, exercise_id: str) -> bool:
         return exercise_id in self._configs
+
+
+def _build_standing_march_config() -> ExerciseConfig:
+    """Dedicated provisional ExerciseConfig for Standing March (front / 45-degree view)."""
+    from raha_ai_engine.exercises.helpers import (
+        PROVISIONAL_THRESHOLD_NOTE,
+        build_instructional_image_refs,
+    )
+    from raha_ai_engine.schemas.common import RehabilitationSpecialty
+    from raha_ai_engine.schemas.exercise import (
+        JointAngleRule,
+        MovementMode,
+        PhaseThresholdRule,
+        QualityRuleSet,
+    )
+    from raha_ai_engine.schemas.movement import CameraView
+
+    return ExerciseConfig(
+        exercise_id="standing_march",
+        exercise_name="Standing March",
+        exercise_category=RehabilitationSpecialty.ORTHOPEDIC,
+        target_body_region="hip_flexors_and_balance",
+        relevant_joints=["hip", "knee"],
+        required_landmarks=[
+            "left_shoulder",
+            "right_shoulder",
+            "left_hip",
+            "right_hip",
+            "left_knee",
+            "right_knee",
+        ],
+        optional_landmarks=["left_ankle", "right_ankle", "nose"],
+        required_camera_views=[CameraView.FRONT, CameraView.OBLIQUE_45, CameraView.UNKNOWN],
+        camera_positioning_instructions=(
+            "Stand facing the camera (front or 45-degree angle) with shoulders, hips, and knees clearly visible."
+        ),
+        movement_mode=MovementMode.ALTERNATING_BILATERAL,
+        movement_direction="alternating_standing_hip_flexion",
+        start_phase=PhaseThresholdRule(
+            metric_name="hip_angle",
+            min_value=160.0,
+            max_value=180.0,
+            description="Standing upright with both hips extended (provisional).",
+        ),
+        peak_phase=PhaseThresholdRule(
+            metric_name="hip_angle",
+            min_value=85.0,
+            max_value=110.0,
+            description="Alternating knee raised to target hip flexion range (provisional).",
+        ),
+        return_phase=PhaseThresholdRule(
+            metric_name="hip_angle",
+            min_value=160.0,
+            max_value=180.0,
+            description="Controlled foot return to standing position (provisional).",
+        ),
+        joint_angle_rules=[
+            JointAngleRule(
+                joint_name="hip",
+                role="primary",
+                start_angle_min=160.0,
+                start_angle_max=180.0,
+                peak_angle_min=85.0,
+                peak_angle_max=110.0,
+                min_valid_rom=45.0,
+            ),
+        ],
+        repetition_hysteresis_degrees=6.0,
+        quality_rules=QualityRuleSet(
+            min_rep_duration_sec=1.0,
+            max_rep_duration_sec=10.0,
+            max_trunk_lean_degrees=15.0,
+            min_confidence=0.65,
+            min_valid_frame_ratio=0.65,
+        ),
+        observable_movement_errors=[
+            "torso_lean",
+            "incomplete_knee_raise",
+            "rapid_foot_return",
+            "unreliable_landmarks",
+        ],
+        confidence_requirements=0.65,
+        thresholds_are_provisional=True,
+        threshold_provenance_note=PROVISIONAL_THRESHOLD_NOTE,
+        safety_limitations=[
+            "Stand near a sturdy chair or counter for balance support if needed.",
+            "2D estimation only; not a clinically validated balance or gait assessment.",
+        ],
+        instructional_images=build_instructional_image_refs(
+            "standing_march",
+            [
+                ("setup", "Stand tall facing the camera with full torso and knees visible."),
+                ("start", "Keep both feet planted hip-width apart and torso upright."),
+                ("peak", "Lift one knee smoothly toward hip height (85–110°)."),
+                ("return", "Lower your foot slowly back to standing before switching legs."),
+            ],
+        ),
+        config_version="1.0.0",
+    )
